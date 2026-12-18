@@ -380,4 +380,25 @@ final class ZoomCameraTests: XCTestCase {
         XCTAssertTrue(c.isAtRest)
         assertOnScreen(c)
     }
+
+    func testAGlideCalledOffRightAwayBarelyMoves() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 3)
+        run(&c, seconds: 1.5)
+        let start = c.center
+        let thing = c.recenter(on: CGPoint(x: 1400, y: 900))
+        let whole = hypot(thing.x - start.x, thing.y - start.y)
+        run(&c, seconds: 0.05, hz: 120) // the pen's ⌘ comes a moment after ⌃⌥
+        c.stopGlide()
+        var centers = [c.center]
+        for _ in 0..<240 { c.step(dt: 1 / 120, pointer: middle); centers.append(c.center) }
+        XCTAssertLessThan(hypot(c.center.x - start.x, c.center.y - start.y), whole * 0.03, "barely moved")
+        XCTAssertTrue(c.isAtRest)
+        // Eases to a stop: no jump on the way.
+        let steps = zip(centers, centers.dropFirst()).map { hypot($1.x - $0.x, $1.y - $0.y) }
+        XCTAssertLessThan(steps.max()!, whole * 0.005)
+        // Slows down the whole way: never back toward where it started.
+        let along = centers.map { Double(($0.x - start.x) * (thing.x - start.x) + ($0.y - start.y) * (thing.y - start.y)) }
+        XCTAssertTrue(zip(along, along.dropFirst()).allSatisfy { $1 >= $0 - 1e-9 })
+    }
 }

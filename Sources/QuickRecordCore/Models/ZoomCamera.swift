@@ -42,6 +42,8 @@ public struct ZoomCamera: Equatable, Sendable {
     /// Recentering covers more ground in one go: both springs at this rate settle in
     /// about 0.7 s, starting and ending softly.
     public static let recenterRate = 13.0
+    /// A glide called off eases to a stop this briskly (about 0.15 s).
+    public static let stopRate = 30.0
     /// A wheel notch zooms by this much; a trackpad's small steps add up smoothly.
     public static let wheelStep = 1.25
     /// Longest frame taken whole: after a stall the motion goes on instead of jumping.
@@ -173,6 +175,20 @@ public struct ZoomCamera: Equatable, Sendable {
         goal = clamped(p, level: max(level, targetLevel))
         glideRate = Self.recenterRate
         return p
+    }
+
+    /// A recentering that wasn't meant after all (the zoom keys turned into the pen's
+    /// right after): the view eases to a stop near where it is, instead of going on.
+    public mutating func stopGlide() {
+        guard goal != nil else { return }
+        // One spring from here, aimed where its own speed would carry it: it slows down
+        // the whole way and never comes back.
+        goal = nil
+        targetVelocity = .zero
+        glideRate = Self.stopRate
+        centerTarget = clamped(CGPoint(x: center.x + centerVelocity.x / glideRate,
+                                       y: center.y + centerVelocity.y / glideRate),
+                               level: max(level, targetLevel))
     }
 
     // MARK: Motion

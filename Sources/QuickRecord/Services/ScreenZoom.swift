@@ -27,12 +27,15 @@ enum ZoomInput {
 /// toward where the pointer goes and easing into the screen's edges. Every motion is a
 /// spring (`ZoomCamera`) stepped once per frame the screen shows (`ScreenFrameClock`),
 /// and the zoom starts only once the first picture is up, so it never jumps. Zoomed,
-/// a tap of the zoom keys (or holding them still) recenters: the view glides so that
-/// what the pointer is on comes to the middle of the display (as near as the edges
-/// allow). The pointer is never moved for it: the mouse stays free all along, and a
-/// tap during a glide turns it, without a stop, toward what the pointer is on then, so
-/// tapping while moving the mouse steers the view along. While zoomed the window takes
-/// clicks:
+/// pressing the zoom keys recenters at once: the view glides so that what the pointer
+/// is on comes to the middle of the display (as near as the edges allow). The pointer
+/// is never moved for it: the mouse stays free all along, and pressing them again
+/// during a glide turns it, without a stop, toward what the pointer is on then, so
+/// pressing while moving the mouse steers the view along. If the keys turn into the
+/// pen's (⌃⌥ then ⌘) within `penWindow`, the glide eases to a stop where it is. Every
+/// response to the keys comes at once (the user's rule): panning, a click back to 1×,
+/// a recenter. While
+/// zoomed the window takes clicks:
 /// what is under a click on screen is not what the picture shows there, so a click goes
 /// back to normal size instead of reaching the app (the window covers the menu bar too,
 /// and this keeps it from ever being stuck behind the picture). The window is recorded
@@ -63,16 +66,12 @@ final class ScreenZoom {
     private var pointer: CGPoint?
     private var movedThisPan = false
     private var panSince: CFTimeInterval = 0
-    /// The zoom keys went down while zoomed: a recenter, when they come up again before
-    /// `settle` (a tap) or once they have been held still that long, unless the wheel
-    /// turns (a zoom) or, while held, the mouse moves (a pan) first; not when they turn
-    /// into another tool's keys (⌃⌥ on the way to the pen's ⌃⌥⌘). How far the mouse
-    /// moved since they went down.
-    private var recenterPending = false
-    private var movedSincePress: CGFloat = 0
-    /// ⌃⌥ is also the way to ⌃⌥⌘ (the pen): the keys must stay alone this long before
-    /// the pointer moves the view or a click resets, so passing through them does nothing.
-    private static let settle: CFTimeInterval = 0.2
+    /// When the zoom keys last started a recenter: if they turn into another tool's keys
+    /// within `penWindow` (⌃⌥ on the way to the pen's ⌃⌥⌘), it wasn't meant.
+    private var recenteredAt: CFTimeInterval?
+    /// ⌃⌥ is also the way to ⌃⌥⌘ (the pen): a recenter its keys started turns out not
+    /// to have been meant if they turn into the pen's this soon. Nothing waits for it.
+    private static let penWindow: CFTimeInterval = 0.2
 
     /// The zoom window's number appeared (to record it) or went away (nil).
     var onWindow: ((Int, Bool) -> Void)?
@@ -96,10 +95,8 @@ final class ScreenZoom {
         case let .pinch(magnification):
             changed = camera.zoom(by: 1 + Double(magnification))
         case .reset:
-            guard !panning || CACurrentMediaTime() - panSince >= Self.settle else { return }
             changed = camera.zoomToNormal()
         }
-        recenterPending = false // zooming, not recentering
         guard changed else { return }
         onChange?()
         if camera.targetLevel > 1 { show() }
@@ -116,12 +113,15 @@ final class ScreenZoom {
         pointer = localMouse()
         movedThisPan = false
         if on {
-            recenterPending = camera.isZoomed
-            movedSincePress = 0
+            // Pressed while zoomed: recenter on what the pointer is on, at once.
+            if camera.isZoomed {
+                recenter(on: pointer ?? localMouse())
+                recenteredAt = panSince
+            }
         } else {
-            // A tap: up again before it settled into a hold.
-            if recenterPending, letGo { recenter(on: pointer ?? localMouse()) }
-            recenterPending = false
+            // Into the pen's keys right after: that recenter wasn't meant; ease to a stop.
+            if !letGo, let at = recenteredAt, panSince - at < Self.penWindow { camera.stopGlide() }
+            recenteredAt = nil
         }
         // Zoomed and still: the clock is paused; the pointer may move the view now.
         if on, camera.isZoomed { run() }
@@ -143,7 +143,7 @@ final class ScreenZoom {
     }
 
     func stop() {
-        recenterPending = false
+        recenteredAt = nil
         clock?.invalidate()
         clock = nil
         stopCapture()
@@ -318,19 +318,8 @@ final class ScreenZoom {
             // Waiting for the first picture: hold still.
             return
         }
-        let settled = CACurrentMediaTime() - panSince >= Self.settle
-        if recenterPending, panning {
-            movedSincePress += hypot(moved.x, moved.y)
-            if movedSincePress > 3, settled {
-                recenterPending = false // held and moved: a pan
-            } else if settled {
-                // Held still: recenter on what the pointer is on.
-                recenterPending = false
-                recenter(on: mouse)
-            }
-        }
         // Keys held and the pointer moved: the view glides the way the pointer goes.
-        if !recenterPending, panning, settled, camera.isZoomed, moved != .zero {
+        if panning, camera.isZoomed, moved != .zero {
             if !movedThisPan {
                 movedThisPan = true
                 onChange?()
