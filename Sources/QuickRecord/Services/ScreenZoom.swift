@@ -119,6 +119,10 @@ final class ScreenZoom {
     private func closeWindow() {
         if let window {
             onWindow?(window.windowNumber, false)
+            // Gone in one frame: the picture is the screen as it is (1×), so nothing
+            // changes on screen. (With the system's close animation the whole screen went
+            // soft for a few frames: the window fades out blurring.)
+            window.alphaValue = 0
             window.orderOut(nil)
         }
         window = nil
@@ -142,6 +146,9 @@ final class ScreenZoom {
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
             panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             panel.isReleasedWhenClosed = false
+            // No appear or close animation: it covers the whole screen, and the system's
+            // fades blur it.
+            panel.animationBehavior = .none
             panel.alphaValue = 0 // shown with the first picture
             panel.setFrame(screen.frame, display: false)
             let view = ZoomView(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -167,7 +174,7 @@ final class ScreenZoom {
         let scale = screen.backingScaleFactor
         let size = screen.frame.size
         let displayID = displayID
-        Task { @MainActor in
+        Task { @MainActor [self] in
             var started = false
             defer {
                 self.starting = false
