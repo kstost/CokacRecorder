@@ -1,6 +1,7 @@
 import AppKit
 import CoreMedia
 import OSLog
+import QuickRecordCore
 import ScreenCaptureKit
 
 private let log = Logger(subsystem: "com.cokac.CokacRecorder", category: "ScreenZoom")
@@ -20,10 +21,13 @@ enum ZoomInput {
 ///
 /// A borderless window over the display shows a live picture of the display
 /// (ScreenCaptureKit, without the pointer and without CokacRecorder's overlays), scaled up
-/// around the pointer: the point under the pointer stays where it is while the level eases
-/// to each new value. The view then stays still, so underlines and arrows can be drawn on
-/// it; it moves only while the zoom keys are held and the
-/// pointer moves, toward where the pointer goes. While zoomed the window takes clicks:
+/// around the pointer: the point under the pointer stays where it is while the level
+/// glides to each new value. The view then stays still, so underlines and arrows can be
+/// drawn on it; it moves only while the zoom keys are held and the pointer moves, gliding
+/// toward where the pointer goes and easing into the screen's edges. Every motion is a
+/// spring (`ZoomCamera`) stepped once per frame the screen shows (`ScreenFrameClock`),
+/// and the zoom starts only once the first picture is up, so it never jumps. While
+/// zoomed the window takes clicks:
 /// what is under a click on screen is not what the picture shows there, so a click goes
 /// back to normal size instead of reaching the app (the window covers the menu bar too,
 /// and this keeps it from ever being stuck behind the picture). The window is recorded
@@ -31,8 +35,6 @@ enum ZoomInput {
 /// goes away and capture stops; if capture can't start, zoom gives up the same way.
 @MainActor
 final class ScreenZoom {
-    static let maxLevel: CGFloat = 5
-
     private let screen: NSScreen
     private let displayID: CGDirectDisplayID
     /// The overlay the zoom sits under, so drawings stay on top.
@@ -42,11 +44,13 @@ final class ScreenZoom {
     private var stream: SCStream?
     private var sink: ZoomFrameSink?
     private var starting = false
-    private var timer: Timer?
-    private(set) var level: CGFloat = 1
-    private var target: CGFloat = 1
-    /// Where the picture's corner is: a point x of the screen shows at offset + level·x.
-    private var offset: CGPoint = .zero
+    /// Steps the motion once per frame shown; paused while nothing moves.
+    private var clock: ScreenFrameClock?
+    /// Where the view looks and how it moves there.
+    private var camera: ZoomCamera
+    /// The first picture is up: until then the window is unseen and the zoom waits, so
+    /// it starts from 1× on screen instead of jumping in part-way.
+    private var hasPicture = false
     /// The zoom keys are held: moving the pointer moves the view.
     private var panning = false
     private var lastMouse: CGPoint?
@@ -65,28 +69,26 @@ final class ScreenZoom {
         self.screen = screen
         self.displayID = displayID
         self.above = overlay
+        camera = ZoomCamera(size: screen.frame.size)
     }
 
-    var isZoomed: Bool { level > 1.001 || target > 1.001 }
+    var isZoomed: Bool { camera.isZoomed }
 
     func handle(_ input: ZoomInput) {
-        var next = target
+        let changed: Bool
         switch input {
         case let .scroll(delta, precise):
-            // A wheel notch is about 1; a trackpad sends many small steps.
-            next *= precise ? exp(delta * 0.012) : pow(1.25, max(-3, min(3, delta)))
+            changed = camera.zoom(scroll: Double(delta), precise: precise)
         case let .pinch(magnification):
-            next *= 1 + magnification
+            changed = camera.zoom(by: 1 + Double(magnification))
         case .reset:
             guard !panning || CACurrentMediaTime() - panSince >= Self.settle else { return }
-            next = 1
+            changed = camera.zoomToNormal()
         }
-        next = min(max(next, 1), Self.maxLevel)
-        guard abs(next - target) > 0.0001 else { return }
+        guard changed else { return }
         onChange?()
-        target = next
-        if target > 1 { show() }
-        startTicking()
+        if camera.targetLevel > 1 { show() }
+        run()
     }
 
     /// The zoom keys went down or up.
@@ -96,6 +98,8 @@ final class ScreenZoom {
         panSince = CACurrentMediaTime()
         lastMouse = on ? localMouse() : nil
         movedThisPan = false
+        // Zoomed and still: the clock is paused; the pointer may move the view now.
+        if on, camera.isZoomed { run() }
     }
 
     /// Back to normal size, eased.
@@ -105,17 +109,20 @@ final class ScreenZoom {
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        clock?.invalidate()
+        clock = nil
         stopCapture()
+        closeWindow()
+        camera = ZoomCamera(size: screen.frame.size)
+    }
+
+    private func closeWindow() {
         if let window {
             onWindow?(window.windowNumber, false)
             window.orderOut(nil)
         }
         window = nil
-        level = 1
-        target = 1
-        offset = .zero
+        hasPicture = false
     }
 
     // MARK: Window and capture
@@ -232,58 +239,54 @@ final class ScreenZoom {
     private func showPicture(_ surface: IOSurface) {
         guard let window else { return }
         picture.contents = surface
-        if window.alphaValue < 1 {
-            window.alphaValue = 1
+        if !hasPicture {
+            // At 1× still (the zoom waited for this), so the picture lies exactly over
+            // the screen it shows: it comes in unseen, and the zoom starts from here.
+            hasPicture = true
             apply()
+            window.alphaValue = 1
         }
     }
 
-    // MARK: Easing
+    // MARK: Motion
 
-    private func startTicking() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+    /// Moves on every frame from now until nothing moves.
+    private func run() {
+        if let clock {
+            clock.isRunning = true
+        } else {
+            clock = ScreenFrameClock(screen: screen) { [weak self] dt in self?.frame(dt) }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
-    private func tick() {
+    private func frame(_ dt: CFTimeInterval) {
         let mouse = localMouse()
-        // Ease toward the target: quick at first, gentle at the end (about 0.3 s), keeping
-        // the point under the pointer where it is.
-        if level != target {
-            let step = (target - level) * 0.18
-            let next = abs(target - level) < 0.002 ? target : level + step
-            offset = CGPoint(x: mouse.x - next * (mouse.x - offset.x) / level,
-                             y: mouse.y - next * (mouse.y - offset.y) / level)
-            level = next
+        if window != nil, !hasPicture {
+            // Waiting for the first picture: hold still.
+            lastMouse = panning ? mouse : nil
+            return
         }
-        // Keys held and the pointer moved: the view goes the way the pointer goes, as far
-        // as it would at the pointer's place in the old follow-the-pointer zoom.
+        // Keys held and the pointer moved: the view glides the way the pointer goes.
         let settled = CACurrentMediaTime() - panSince >= Self.settle
-        if panning, settled, let last = lastMouse, last != mouse {
+        if panning, settled, camera.isZoomed, let last = lastMouse, last != mouse {
             if !movedThisPan {
                 movedThisPan = true
                 onChange?()
             }
-            offset.x += (1 - level) * (mouse.x - last.x)
-            offset.y += (1 - level) * (mouse.y - last.y)
+            camera.pan(pointerMoved: CGPoint(x: mouse.x - last.x, y: mouse.y - last.y))
         }
         lastMouse = panning ? mouse : nil
-        clampOffset()
+        camera.step(dt: dt, pointer: mouse)
         apply()
-        if level == 1, target == 1 {
+        guard camera.isAtRest else { return }
+        if !camera.isZoomed {
             // Back to normal: nothing to show, nothing to capture.
-            timer?.invalidate()
-            timer = nil
+            clock?.isRunning = false
             stopCapture()
-            if let window {
-                onWindow?(window.windowNumber, false)
-                window.orderOut(nil)
-            }
-            window = nil
+            closeWindow()
+        } else if !panning {
+            // Zoomed and still: nothing to do until the next input.
+            clock?.isRunning = false
         }
     }
 
@@ -294,19 +297,13 @@ final class ScreenZoom {
         return CGPoint(x: min(max(m.x - f.minX, 0), f.width), y: min(max(m.y - f.minY, 0), f.height))
     }
 
-    /// The picture always covers the whole display: no black edge.
-    private func clampOffset() {
-        let size = screen.frame.size
-        offset.x = min(max(offset.x, size.width * (1 - level)), 0)
-        offset.y = min(max(offset.y, size.height * (1 - level)), 0)
-    }
-
     private func apply() {
         guard let view = window?.contentView else { return }
+        let level = CGFloat(camera.level)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         picture.bounds = CGRect(origin: .zero, size: view.bounds.size)
-        picture.position = offset
+        picture.position = camera.offset
         picture.transform = CATransform3DMakeScale(level, level, 1)
         CATransaction.commit()
     }

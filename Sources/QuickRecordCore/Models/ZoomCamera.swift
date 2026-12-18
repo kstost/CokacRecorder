@@ -1,0 +1,174 @@
+import Foundation
+
+/// Where the zoomed view of the screen looks and how it moves there (`DrawTool.zoom`).
+///
+/// Every motion is a critically damped spring: it starts gently (no jump in speed when a
+/// wheel notch or a pinch arrives mid-move, since the speed carries over), never
+/// overshoots a target that stays put, and settles softly. The level moves in log space,
+/// so 1×→2× takes as long as 2×→4× and every step of the wheel feels the same. Each step
+/// is solved exactly, so the path is the same at 60 Hz and at 120 Hz (ProMotion).
+///
+/// - Zooming keeps the point under the pointer where it is.
+/// - Panning moves a target the view glides after, and the target stops at the screen's
+///   edges (as they will be once the zoom settles), so the view eases into an edge
+///   instead of hitting it, and a push to the edge during a zoom still reaches it.
+/// - The view never shows past the screen's edges (no black band).
+///
+/// Coordinates are the display's own points, origin at the bottom left (AppKit).
+public struct ZoomCamera: Equatable, Sendable {
+    public static let maxLevel = 5.0
+    /// Spring rates (1/s): about 0.4 s to settle a zoom, 0.3 s a pan.
+    public static let zoomRate = 11.0
+    public static let panRate = 14.0
+    /// A wheel notch zooms by this much; a trackpad's small steps add up smoothly.
+    public static let wheelStep = 1.25
+    /// Longest frame taken whole: after a stall the motion goes on instead of jumping.
+    public static let longestStep = 1.0 / 30.0
+    /// Closer than this (points on screen) and slower than `restSpeed` (points a second)
+    /// is the same as there: nobody can see the rest of the way.
+    static let restDistance = 0.05
+    static let restSpeed = 1.0
+
+    public let size: CGSize
+    /// ln(level), now and where it is going, and how fast it moves.
+    public private(set) var logLevel = 0.0
+    public private(set) var logTarget = 0.0
+    private var logVelocity = 0.0
+    /// The screen point shown at the middle of the display, now and where it is going.
+    public private(set) var center: CGPoint
+    public private(set) var centerTarget: CGPoint
+    private var centerVelocity = CGPoint.zero
+
+    public init(size: CGSize) {
+        self.size = size
+        center = CGPoint(x: size.width / 2, y: size.height / 2)
+        centerTarget = center
+    }
+
+    public var level: Double { exp(logLevel) }
+    public var targetLevel: Double { exp(logTarget) }
+
+    /// Zoomed in, or on the way in or out.
+    public var isZoomed: Bool { logLevel > 0 || logTarget > 0 }
+
+    /// Nothing moving.
+    public var isAtRest: Bool {
+        logLevel == logTarget && logVelocity == 0 && center == centerTarget && centerVelocity == .zero
+    }
+
+    /// Where the picture of the screen goes: screen point p shows at offset + level·p.
+    public var offset: CGPoint {
+        let l = level
+        return CGPoint(x: size.width / 2 - l * center.x, y: size.height / 2 - l * center.y)
+    }
+
+    /// The screen point shown at display point `d`.
+    public func screenPoint(atDisplay d: CGPoint) -> CGPoint {
+        let l = level
+        return CGPoint(x: center.x + (d.x - size.width / 2) / l, y: center.y + (d.y - size.height / 2) / l)
+    }
+
+    // MARK: Input
+
+    /// Zooms in (> 1) or out (< 1) by `factor`, between 1× and `maxLevel`. Whether the
+    /// target changed.
+    @discardableResult
+    public mutating func zoom(by factor: Double) -> Bool {
+        guard factor > 0, factor.isFinite else { return false }
+        let next = min(max(logTarget + log(factor), 0), log(Self.maxLevel))
+        guard abs(next - logTarget) > 1e-6 else { return false }
+        logTarget = next
+        return true
+    }
+
+    /// The wheel or two fingers, up zooming in. `precise` (a trackpad or Magic Mouse)
+    /// sends many small steps; a wheel sends notches of about 1.
+    @discardableResult
+    public mutating func zoom(scroll delta: Double, precise: Bool) -> Bool {
+        zoom(by: precise ? exp(delta * 0.012) : pow(Self.wheelStep, min(max(delta, -3), 3)))
+    }
+
+    /// Back to 1×, eased like any other zoom.
+    @discardableResult
+    public mutating func zoomToNormal() -> Bool {
+        guard logTarget != 0 else { return false }
+        logTarget = 0
+        return true
+    }
+
+    /// The pointer moved by `delta` with the zoom keys held: the view glides that way, as
+    /// far as a view that follows the pointer would (more when zoomed in further).
+    public mutating func pan(pointerMoved delta: CGPoint) {
+        let l = level
+        let gain = (l - 1) / l
+        centerTarget.x += gain * delta.x
+        centerTarget.y += gain * delta.y
+        centerTarget = clamped(centerTarget, level: targetLevel)
+    }
+
+    // MARK: Motion
+
+    /// Moves everything on by `dt` seconds, zooming around `pointer`.
+    public mutating func step(dt: Double, pointer: CGPoint) {
+        guard dt > 0 else { return }
+        let dt = min(dt, Self.longestStep)
+
+        // Level: the point under the pointer stays put, and the pan target moves with it
+        // so the zoom doesn't read as a pan.
+        let before = level
+        Self.spring(&logLevel, &logVelocity, to: logTarget, rate: Self.zoomRate, dt: dt)
+        // A change of ln(level) by d moves the screen's far edge by about d·side.
+        let side = Double(max(size.width, size.height))
+        if abs(logLevel - logTarget) * side < Self.restDistance, abs(logVelocity) * side < Self.restSpeed {
+            logLevel = logTarget
+            logVelocity = 0
+        }
+        let after = level
+        if after != before {
+            let k = 1 / before - 1 / after
+            let shift = CGPoint(x: (pointer.x - size.width / 2) * k, y: (pointer.y - size.height / 2) * k)
+            center.x += shift.x
+            center.y += shift.y
+            centerTarget.x += shift.x
+            centerTarget.y += shift.y
+        }
+        centerTarget = clamped(centerTarget, level: targetLevel)
+
+        // Position: glide after the target.
+        var x = Double(center.x), vx = Double(centerVelocity.x)
+        var y = Double(center.y), vy = Double(centerVelocity.y)
+        Self.spring(&x, &vx, to: Double(centerTarget.x), rate: Self.panRate, dt: dt)
+        Self.spring(&y, &vy, to: Double(centerTarget.y), rate: Self.panRate, dt: dt)
+        center = CGPoint(x: x, y: y)
+        centerVelocity = CGPoint(x: vx, y: vy)
+
+        // Never past an edge of the view as it is now (the target may be past it while
+        // zooming in: the view then rides the edge out); along that side it stops there.
+        let inside = clamped(center, level: after)
+        if inside.x != center.x { centerVelocity.x = 0 }
+        if inside.y != center.y { centerVelocity.y = 0 }
+        center = inside
+        // Seen at `after`, a screen point of difference is `after` points on the display.
+        if hypot(center.x - centerTarget.x, center.y - centerTarget.y) * after < Self.restDistance,
+           hypot(centerVelocity.x, centerVelocity.y) * after < Self.restSpeed {
+            center = centerTarget
+            centerVelocity = .zero
+        }
+    }
+
+    /// The middle of a view at `level` that stays on the screen.
+    private func clamped(_ p: CGPoint, level: Double) -> CGPoint {
+        let halfW = size.width / (2 * level), halfH = size.height / (2 * level)
+        return CGPoint(x: min(max(p.x, halfW), size.width - halfW),
+                       y: min(max(p.y, halfH), size.height - halfH))
+    }
+
+    /// One step of a critically damped spring, solved exactly.
+    static func spring(_ x: inout Double, _ v: inout Double, to target: Double, rate w: Double, dt: Double) {
+        let y = x - target
+        let k = v + w * y
+        let e = exp(-w * dt)
+        x = target + (y + k * dt) * e
+        v = (v - w * k * dt) * e
+    }
+}

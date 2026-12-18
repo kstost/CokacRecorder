@@ -1,0 +1,174 @@
+import XCTest
+@testable import QuickRecordCore
+
+final class ZoomCameraTests: XCTestCase {
+    private let size = CGSize(width: 1512, height: 982)
+    private var middle: CGPoint { CGPoint(x: size.width / 2, y: size.height / 2) }
+
+    /// Runs `seconds` at `hz` frames a second with the pointer at `pointer`; the level at
+    /// each frame.
+    @discardableResult
+    private func run(_ c: inout ZoomCamera, seconds: Double, hz: Double = 60, pointer: CGPoint? = nil) -> [Double] {
+        var levels: [Double] = []
+        for _ in 0..<Int((seconds * hz).rounded()) {
+            c.step(dt: 1 / hz, pointer: pointer ?? middle)
+            levels.append(c.level)
+        }
+        return levels
+    }
+
+    private func assertOnScreen(_ c: ZoomCamera, file: StaticString = #filePath, line: UInt = #line) {
+        let o = c.offset, l = c.level
+        XCTAssertLessThanOrEqual(o.x, 1e-6, "black band on the left", file: file, line: line)
+        XCTAssertLessThanOrEqual(o.y, 1e-6, "black band at the bottom", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(o.x + l * size.width, size.width - 1e-6, "black band on the right", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(o.y + l * size.height, size.height - 1e-6, "black band at the top", file: file, line: line)
+    }
+
+    func testStartsAtRestAtNormalSize() {
+        let c = ZoomCamera(size: size)
+        XCTAssertEqual(c.level, 1)
+        XCTAssertFalse(c.isZoomed)
+        XCTAssertTrue(c.isAtRest)
+        XCTAssertEqual(c.offset, .zero)
+    }
+
+    func testZoomStartsGentlyAndSettlesWithoutOvershoot() {
+        var c = ZoomCamera(size: size)
+        XCTAssertTrue(c.zoom(by: 2))
+        let levels = run(&c, seconds: 1.2)
+        // Gentle start: the second frame moves more than the first.
+        XCTAssertLessThan(levels[0] - 1, levels[1] - levels[0])
+        // Never past 2×, and always on the way there.
+        XCTAssertTrue(zip(levels, levels.dropFirst()).allSatisfy { $0 <= $1 + 1e-12 })
+        XCTAssertLessThanOrEqual(levels.max()!, 2 + 1e-9)
+        // About 0.4 s to be nearly there, and at rest after.
+        XCTAssertGreaterThan(levels[Int(0.4 * 60)], 1.9)
+        XCTAssertEqual(c.level, 2, accuracy: 1e-9)
+        XCTAssertTrue(c.isAtRest)
+    }
+
+    func testNoJerkWhenAnotherNotchArrivesMidZoom() {
+        var c = ZoomCamera(size: size)
+        c.zoom(scroll: 1, precise: false)
+        var levels = run(&c, seconds: 0.1)
+        c.zoom(scroll: 1, precise: false)
+        levels += run(&c, seconds: 0.1)
+        // Frame-to-frame speed (in log level) never changes by more than a little: the
+        // speed carries over instead of jumping when the target moves.
+        let speeds = zip(levels, levels.dropFirst()).map { log($1) - log($0) }
+        let jumps = zip(speeds, speeds.dropFirst()).map { abs($1 - $0) }
+        XCTAssertLessThan(jumps.max()!, 0.012)
+    }
+
+    func testSamePathAtSixtyAndOneTwentyHertz() {
+        var a = ZoomCamera(size: size), b = ZoomCamera(size: size)
+        let pointer = CGPoint(x: 600, y: 500)
+        a.zoom(by: 3); b.zoom(by: 3)
+        run(&a, seconds: 0.25, hz: 60, pointer: pointer)
+        run(&b, seconds: 0.25, hz: 120, pointer: pointer)
+        XCTAssertEqual(a.level, b.level, accuracy: 1e-9)
+        XCTAssertEqual(a.center.x, b.center.x, accuracy: 1e-6)
+        XCTAssertEqual(a.center.y, b.center.y, accuracy: 1e-6)
+    }
+
+    func testPointUnderThePointerStaysPut() {
+        var c = ZoomCamera(size: size)
+        let pointer = CGPoint(x: 700, y: 520)
+        let under = c.screenPoint(atDisplay: pointer)
+        c.zoom(by: 4)
+        for _ in 0..<60 {
+            c.step(dt: 1 / 60, pointer: pointer)
+            let now = c.screenPoint(atDisplay: pointer)
+            XCTAssertEqual(now.x, under.x, accuracy: 1e-6)
+            XCTAssertEqual(now.y, under.y, accuracy: 1e-6)
+        }
+    }
+
+    func testPanGlidesAndEasesIntoTheEdge() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 2)
+        run(&c, seconds: 1)
+        // A long push right: the view glides there and slows into the edge.
+        c.pan(pointerMoved: CGPoint(x: 5000, y: 0))
+        var xs: [Double] = [Double(c.center.x)]
+        for _ in 0..<90 {
+            c.step(dt: 1 / 60, pointer: middle)
+            xs.append(Double(c.center.x))
+            assertOnScreen(c)
+        }
+        let edge = Double(size.width) - Double(size.width) / 4
+        XCTAssertEqual(xs.last!, edge, accuracy: 1e-6)
+        let steps = zip(xs, xs.dropFirst()).map { $1 - $0 }
+        XCTAssertTrue(steps.allSatisfy { $0 >= -1e-9 }, "never comes back")
+        XCTAssertLessThan(steps[0], steps[1], "starts gently")
+        XCTAssertLessThan(steps[40], steps[10], "slows down near the edge")
+        XCTAssertTrue(c.isAtRest)
+    }
+
+    func testPushToTheEdgeDuringAZoomReachesTheFinalEdge() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 4)
+        run(&c, seconds: 0.05) // barely started: the edge is still close to the middle
+        c.pan(pointerMoved: CGPoint(x: 0, y: 5000))
+        run(&c, seconds: 1.5)
+        XCTAssertEqual(c.level, 4, accuracy: 1e-3)
+        XCTAssertEqual(c.center.y, size.height - size.height / 8, accuracy: 0.05)
+        XCTAssertTrue(c.isAtRest)
+        assertOnScreen(c)
+    }
+
+    func testNeverShowsPastTheEdges() {
+        var c = ZoomCamera(size: size)
+        var seed: UInt64 = 42
+        func random() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Double(seed >> 11) / Double(1 << 53)
+        }
+        for i in 0..<600 {
+            if i % 7 == 0 { c.zoom(scroll: random() * 6 - 2.5, precise: false) }
+            if i % 3 == 0 { c.pan(pointerMoved: CGPoint(x: random() * 400 - 200, y: random() * 400 - 200)) }
+            if i % 97 == 0 { c.zoomToNormal() }
+            let pointer = CGPoint(x: random() * size.width, y: random() * size.height)
+            c.step(dt: 1 / 60 + random() / 50, pointer: pointer)
+            assertOnScreen(c)
+            XCTAssertGreaterThanOrEqual(c.level, 1 - 1e-12)
+            XCTAssertLessThanOrEqual(c.level, ZoomCamera.maxLevel + 1e-9)
+        }
+    }
+
+    func testBackToNormalEndsExactlyAtRest() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 5)
+        run(&c, seconds: 1, pointer: CGPoint(x: 100, y: 100))
+        c.pan(pointerMoved: CGPoint(x: 300, y: -200))
+        run(&c, seconds: 0.2)
+        XCTAssertTrue(c.zoomToNormal())
+        let levels = run(&c, seconds: 1.5, pointer: CGPoint(x: 1400, y: 900))
+        XCTAssertTrue(zip(levels, levels.dropFirst()).allSatisfy { $0 >= $1 - 1e-12 })
+        XCTAssertEqual(c.level, 1)
+        XCTAssertFalse(c.isZoomed)
+        XCTAssertTrue(c.isAtRest)
+        XCTAssertEqual(c.offset.x, 0, accuracy: 1e-9)
+        XCTAssertEqual(c.offset.y, 0, accuracy: 1e-9)
+    }
+
+    func testLimitsAndInputMapping() {
+        var c = ZoomCamera(size: size)
+        XCTAssertFalse(c.zoom(by: 0.5), "already at 1×")
+        XCTAssertFalse(c.zoomToNormal())
+        XCTAssertTrue(c.zoom(scroll: 1, precise: false))
+        XCTAssertEqual(c.targetLevel, ZoomCamera.wheelStep, accuracy: 1e-9)
+        c.zoom(by: 100)
+        XCTAssertEqual(c.targetLevel, ZoomCamera.maxLevel, accuracy: 1e-9)
+        XCTAssertFalse(c.zoom(by: 2), "already at the most")
+        XCTAssertFalse(c.zoom(by: .nan))
+    }
+
+    func testStallDoesNotJump() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 4)
+        c.step(dt: 2, pointer: middle) // the app was busy for two seconds
+        XCTAssertLessThan(c.level, 1.5, "goes on from where it was instead of jumping to the end")
+    }
+}

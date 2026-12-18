@@ -37,7 +37,8 @@ final class MouseIndicatorOverlay {
     private var keyTapSource: CFRunLoopSource?
     private var activeDisplayID: UInt32?
     private var canvas: PenCanvasView?
-    private var penPoll: Timer?
+    /// Reads the drawing keys and moves the laser once per frame the screen shows.
+    private var penClock: ScreenFrameClock?
     private var penTool: DrawTool?
     /// ⌘Z removes the last drawing, held only while something drawn is on screen so
     /// that otherwise ⌘Z still reaches the app being used.
@@ -203,13 +204,12 @@ final class MouseIndicatorOverlay {
             canvas.onZoom = { [weak zoom] input in zoom?.handle(input) }
             self.zoom = zoom
         }
-        // 60 times a second: a cheap read of the modifier state, so drawing turns on as
-        // soon as the keys go down, before the first press; it also moves the laser.
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.pollPen() }
+        // Every frame the screen shows (60 or 120 times a second): a cheap read of the
+        // modifier state, so drawing turns on as soon as the keys go down, before the
+        // first press; it also moves the laser, in step with the screen.
+        if let screen = window?.screen ?? NSScreen.main {
+            penClock = ScreenFrameClock(screen: screen) { [weak self] _ in self?.pollPen() }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        penPoll = timer
 
         // Events that go to other apps only: while a tool's keys are held the overlay
         // takes the wheel itself, and the drawings stay.
@@ -381,8 +381,8 @@ final class MouseIndicatorOverlay {
         keyTap = nil
         keyTapSource = nil
         held.clear()
-        penPoll?.invalidate()
-        penPoll = nil
+        penClock?.invalidate()
+        penClock = nil
         penTool = nil
         appliedSettings = nil
         zoom?.stop()
