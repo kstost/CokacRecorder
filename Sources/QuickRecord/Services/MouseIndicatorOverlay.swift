@@ -296,11 +296,21 @@ final class MouseIndicatorOverlay {
         }
     }
 
-    /// Modifiers alone that lead to a drawing tool are not shown as keys, so the video
-    /// doesn't read "⌘" while a rectangle is drawn. Shortcuts with a key (⌘C) still show.
-    private func hidesForDrawing(_ modifiers: UInt32) -> Bool {
-        guard canvas != nil, modifiers != 0 else { return false }
-        return DrawTool.allCases.contains { penTools[$0].enabled && modifiers & ~penTools[$0].modifiers == 0 }
+    /// What the modifiers held mean for drawing (`DrawToolKeys.role`); with drawing off,
+    /// nothing.
+    private func drawingRole(_ modifiers: UInt32) -> DrawToolKeys.HeldRole {
+        canvas == nil ? .other : penTools.role(ofHeld: modifiers)
+    }
+
+    /// Modifiers that may be on the way to a tool's keys (⌃ before ⌃⌥), shown only if
+    /// they are still held alone after this long: the video doesn't read "⌃" then "⌃⌥"
+    /// while zooming, yet ⌃ for a ⌃-click still shows, a moment late.
+    private static let modifierWait: TimeInterval = 0.2
+    private var modifierTimer: Timer?
+
+    private func cancelModifierWait() {
+        modifierTimer?.invalidate()
+        modifierTimer = nil
     }
 
     /// The system turns a tap off when it is slow or on user input; turn it back on.
@@ -309,6 +319,7 @@ final class MouseIndicatorOverlay {
     }
 
     fileprivate func keyPressed(keyCode: UInt32, flags: CGEventFlags, characters: String?) {
+        cancelModifierWait() // a key with them: the shortcut shows (⌃C), not ⌃ alone
         held.press(keyCode)
         heldChanged()
         // Undo of a drawing is part of drawing: not shown.
@@ -331,7 +342,9 @@ final class MouseIndicatorOverlay {
     /// Tells the row whether keys are held, before any new cap is drawn, so the cap is
     /// drawn pressed in from the start.
     private func heldChanged() {
-        indicator?.setKeysHeld(held.isHolding)
+        // A tool's keys alone are drawing, not keys held: the row fades as it would.
+        let drawingOnly = held.keyCodes.isEmpty && drawingRole(held.modifiers) == .drawing
+        indicator?.setKeysHeld(held.isHolding && !drawingOnly)
         if held.isHolding, heldCheck == nil {
             heldCheck = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.checkHeldKeys() }
@@ -354,11 +367,24 @@ final class MouseIndicatorOverlay {
         let now = Self.modifiers(of: flags)
         let pressed = held.setModifiers(now)
         heldChanged()
-        if hidesForDrawing(now) {
+        cancelModifierWait()
+        switch drawingRole(now) {
+        case .drawing:
+            // A tool's keys: no cap, and the row lets go of any modifiers it showed.
             indicator?.modifiersChanged(to: 0, pressed: false)
-            return
+        case .maybeDrawing where pressed:
+            // Maybe on the way to a tool's keys: show them only if they stay as they are.
+            modifierTimer = Timer.scheduledTimer(withTimeInterval: Self.modifierWait, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.modifierTimer = nil
+                    guard self.held.modifiers == now, self.held.keyCodes.isEmpty else { return }
+                    self.indicator?.modifiersChanged(to: now, pressed: true)
+                }
+            }
+        default:
+            indicator?.modifiersChanged(to: now, pressed: pressed)
         }
-        indicator?.modifiersChanged(to: now, pressed: pressed)
     }
 
     private static func modifiers(of flags: CGEventFlags) -> UInt32 {
@@ -396,6 +422,7 @@ final class MouseIndicatorOverlay {
         clearObservers.removeAll()
         heldCheck?.invalidate()
         heldCheck = nil
+        cancelModifierWait()
         if let window {
             Self.overlayWindowNumbers.remove(window.windowNumber)
             window.orderOut(nil)

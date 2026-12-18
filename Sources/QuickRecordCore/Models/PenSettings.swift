@@ -141,6 +141,25 @@ public struct DrawToolKeys: Codable, Equatable, Sendable {
         DrawTool.allCases.first { self[$0].enabled && PenSettings.isActive(held: held, wanted: self[$0].modifiers) }
     }
 
+    /// What the modifiers held mean for drawing, for the key display.
+    public enum HeldRole: Equatable, Sendable {
+        /// Exactly a tool's keys: drawing (or zooming), not typing a shortcut.
+        case drawing
+        /// Some of a tool's keys and nothing else: maybe on the way to them (⌃ before
+        /// ⌃⌥ for the zoom), maybe a key of its own (⌃ for ⌃-click).
+        case maybeDrawing
+        /// Nothing to do with drawing.
+        case other
+    }
+
+    public func role(ofHeld held: UInt32) -> HeldRole {
+        let m = held & KeyCombo.Modifier.all
+        guard m != 0 else { return .other }
+        if tool(forHeld: m) != nil { return .drawing }
+        let part = DrawTool.allCases.contains { self[$0].enabled && m & ~self[$0].modifiers == 0 }
+        return part ? .maybeDrawing : .other
+    }
+
     /// Another tool, on, with these keys.
     public func conflict(with modifiers: UInt32, except tool: DrawTool) -> DrawTool? {
         DrawTool.allCases.first { $0 != tool && self[$0].enabled && self[$0].modifiers == modifiers }
