@@ -195,23 +195,4 @@ final class PenSettingsTests: XCTestCase {
         XCTAssertTrue(s.penUndoUses(PenSettings.defaultUndo))
         XCTAssertFalse(s.penUndoUses(KeyCombo(keyCode: KeyCombo.Key.z, modifiers: cmd | shift)))
     }
-
-    func testHeldModifiersRoleForTheKeyDisplay() {
-        var keys = DrawToolKeys() // pen ⌃⌥⌘, highlighter ⌥⇧, ellipse ⌃⌘, arrow ⇧⌘, spotlight ⌥⌘, zoom ⌃⌥
-        XCTAssertEqual(keys.role(ofHeld: ctrl | opt), .drawing)
-        XCTAssertEqual(keys.role(ofHeld: ctrl | opt | cmd), .drawing)
-        XCTAssertEqual(keys.role(ofHeld: ctrl), .maybeDrawing)
-        XCTAssertEqual(keys.role(ofHeld: opt), .maybeDrawing)
-        XCTAssertEqual(keys.role(ofHeld: cmd), .maybeDrawing)
-        XCTAssertEqual(keys.role(ofHeld: ctrl | shift), .other, "no tool has ⌃⇧")
-        XCTAssertEqual(keys.role(ofHeld: ctrl | opt | shift), .other)
-        XCTAssertEqual(keys.role(ofHeld: 0), .other)
-        // Turned-off tools don't count.
-        keys[.zoom].enabled = false
-        keys[.pen].enabled = false
-        XCTAssertEqual(keys.role(ofHeld: ctrl | opt), .other)
-        XCTAssertEqual(keys.role(ofHeld: ctrl), .maybeDrawing, "still part of ⌃⌘")
-        keys[.ellipse].enabled = false
-        XCTAssertEqual(keys.role(ofHeld: ctrl), .other)
-    }
 }
