@@ -23,10 +23,12 @@ enum ZoomInput {
 /// around the pointer: the point under the pointer stays where it is while the level eases
 /// to each new value. The view then stays still, so underlines and arrows can be drawn on
 /// it; it moves only while the zoom keys are held and the
-/// pointer moves, toward where the pointer goes. While zoomed the window takes clicks and
-/// does nothing with them: what is under a click on screen is not what the picture shows
-/// there. The window is recorded like the other overlays, so the video zooms with the
-/// screen. At normal size the window goes away and capture stops.
+/// pointer moves, toward where the pointer goes. While zoomed the window takes clicks:
+/// what is under a click on screen is not what the picture shows there, so a click goes
+/// back to normal size instead of reaching the app (the window covers the menu bar too,
+/// and this keeps it from ever being stuck behind the picture). The window is recorded
+/// like the other overlays, so the video zooms with the screen. At normal size the window
+/// goes away and capture stops; if capture can't start, zoom gives up the same way.
 @MainActor
 final class ScreenZoom {
     static let maxLevel: CGFloat = 5
@@ -136,6 +138,7 @@ final class ScreenZoom {
             panel.alphaValue = 0 // shown with the first picture
             panel.setFrame(screen.frame, display: false)
             let view = ZoomView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            view.onClick = { [weak self] in self?.reset() }
             view.wantsLayer = true
             view.layer?.backgroundColor = NSColor.black.cgColor
             picture.anchorPoint = .zero
@@ -158,7 +161,11 @@ final class ScreenZoom {
         let size = screen.frame.size
         let displayID = displayID
         Task { @MainActor in
-            defer { self.starting = false }
+            var started = false
+            defer {
+                self.starting = false
+                if !started { self.captureDidNotStart(for: zoomNumber) }
+            }
             do {
                 // The zoom window and the overlays must not be in their own picture. Wait
                 // until the new window is listed, or it would show itself, ever smaller.
@@ -187,15 +194,30 @@ final class ScreenZoom {
                 let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
                 try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: sink.queue)
                 try await stream.startCapture()
-                guard self.window != nil else {
+                // Gone, or replaced by a window this picture doesn't leave out.
+                guard self.window != nil, self.window?.windowNumber == zoomNumber else {
                     try? await stream.stopCapture()
                     return
                 }
                 self.stream = stream
                 self.sink = sink
+                started = true
             } catch {
                 log.error("Zoom capture failed: \(String(describing: error), privacy: .public)")
             }
+        }
+    }
+
+    /// Capture didn't start. For this window, give up: an unseen window (alpha 0 until the
+    /// first picture) must not stay over the screen taking clicks. If the window was
+    /// replaced meanwhile, start again for the new one.
+    private func captureDidNotStart(for zoomNumber: Int?) {
+        guard let window, stream == nil else { return }
+        if window.windowNumber == zoomNumber {
+            log.error("Zoom gave up: no picture of the display")
+            stop()
+        } else if !starting {
+            startCapture()
         }
     }
 
@@ -290,12 +312,14 @@ final class ScreenZoom {
     }
 }
 
-/// Takes clicks and does nothing, so the app underneath gets none while zoomed.
+/// Takes clicks so the app underneath gets none while zoomed; a click goes back to
+/// normal size.
 private final class ZoomView: NSView {
+    var onClick: (() -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) {}
-    override func rightMouseDown(with event: NSEvent) {}
-    override func otherMouseDown(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) { onClick?() }
+    override func rightMouseDown(with event: NSEvent) { onClick?() }
+    override func otherMouseDown(with event: NSEvent) { onClick?() }
 }
 
 /// Hands each new frame's surface to the main thread. Frames that repeat the last one

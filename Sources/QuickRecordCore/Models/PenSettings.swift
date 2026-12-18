@@ -1,33 +1,8 @@
 import Foundation
 
-/// Drawing on the screen while recording: hold the chosen modifier keys and drag to draw
-/// a line. While the keys are held the drag goes to CokacRecorder's overlay, not to the
-/// app underneath, so nothing there is clicked or moved.
-/// Quick colour choices offered next to the colour well.
-public enum PenColor: String, Codable, CaseIterable, Sendable {
-    case red, yellow, green, blue, white
-
-    public var title: String {
-        switch self {
-        case .red: return L(ko: "빨강", en: "Red", ja: "赤", zh: "红色")
-        case .yellow: return L(ko: "노랑", en: "Yellow", ja: "黄", zh: "黄色")
-        case .green: return L(ko: "초록", en: "Green", ja: "緑", zh: "绿色")
-        case .blue: return L(ko: "파랑", en: "Blue", ja: "青", zh: "蓝色")
-        case .white: return L(ko: "흰색", en: "White", ja: "白", zh: "白色")
-        }
-    }
-
-    /// sRGB components, 0...1.
-    public var rgb: (red: Double, green: Double, blue: Double) {
-        switch self {
-        case .red: return (1.0, 0.23, 0.19)
-        case .yellow: return (1.0, 0.84, 0.04)
-        case .green: return (0.2, 0.84, 0.29)
-        case .blue: return (0.04, 0.52, 1.0)
-        case .white: return (1.0, 1.0, 1.0)
-        }
-    }
-}
+// Drawing on the screen while recording: hold the chosen modifier keys and drag to draw
+// a line. While the keys are held the drag goes to CokacRecorder's overlay, not to the
+// app underneath, so nothing there is clicked or moved.
 
 /// What a drag draws, picked by the modifier keys held when it starts.
 /// The order is the order in Settings.
@@ -69,12 +44,16 @@ public enum DrawTool: String, Codable, CaseIterable, Sendable {
     /// Every tool but zoom draws when dragged.
     public var draws: Bool { self != .zoom }
 
+    /// Yellow for the highlighter, red for the rest (the system's sRGB red and yellow).
     public var defaultColor: RGBColor {
-        let rgb = (self == .highlighter ? PenColor.yellow : PenColor.red).rgb
-        return RGBColor(red: rgb.red, green: rgb.green, blue: rgb.blue)
+        self == .highlighter ? RGBColor(red: 1.0, green: 0.84, blue: 0.04) : RGBColor(red: 1.0, green: 0.23, blue: 0.19)
     }
 
-    /// ⌃⌥⌘ pen, ⇧ underline, ⌘ rectangle, ⇧⌘ arrow; the other tools take combinations no
+    /// Tools on a single key (⇧ underline, ⌘ rectangle) start off: with them on, an
+    /// ordinary ⇧-click or ⌘-click in the app being recorded would draw instead.
+    public var enabledByDefault: Bool { defaultModifiers.nonzeroBitCount > 1 }
+
+    /// ⌃⌥⌘ pen, ⇧ underline, ⌘ rectangle (those two start off), ⇧⌘ arrow; the other tools take combinations no
     /// other tool uses: ⌥⇧ highlighter, ⌃⌘ ellipse, ⌥⌘ spotlight. Zoom: ⌃⌥, free and
     /// apart from ⌃ alone, which macOS's own zoom may use with the wheel.
     public var defaultModifiers: UInt32 {
@@ -133,7 +112,7 @@ public struct DrawToolKeys: Codable, Equatable, Sendable {
     private var values: [String: DrawToolSetting]
 
     public init() {
-        values = Dictionary(uniqueKeysWithValues: DrawTool.allCases.map { ($0.rawValue, DrawToolSetting(modifiers: $0.defaultModifiers)) })
+        values = Dictionary(uniqueKeysWithValues: DrawTool.allCases.map { ($0.rawValue, Self.defaultSetting($0)) })
     }
 
     public init(from decoder: Decoder) throws {
@@ -153,7 +132,7 @@ public struct DrawToolKeys: Codable, Equatable, Sendable {
     }
 
     public subscript(tool: DrawTool) -> DrawToolSetting {
-        get { values[tool.rawValue] ?? DrawToolSetting(modifiers: tool.defaultModifiers) }
+        get { values[tool.rawValue] ?? Self.defaultSetting(tool) }
         set { values[tool.rawValue] = newValue }
     }
 
@@ -182,6 +161,10 @@ public struct DrawToolKeys: Codable, Equatable, Sendable {
             s[tool] = t
         }
         return s
+    }
+
+    private static func defaultSetting(_ tool: DrawTool) -> DrawToolSetting {
+        DrawToolSetting(enabled: tool.enabledByDefault, modifiers: tool.defaultModifiers)
     }
 
     public static let defaults = DrawToolKeys()

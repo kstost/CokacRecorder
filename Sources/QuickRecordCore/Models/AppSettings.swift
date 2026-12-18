@@ -104,7 +104,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var copyLastHotkey: KeyCombo = .copyLast
     public var copyLastHotkeyEnabled: Bool = true
     /// Drawing while recording (`DrawTool`): hold a tool's keys (`drawTools`) and drag.
-    public var penEnabled: Bool = true
+    /// Off until turned on in Settings: while on, the tools' keys take the mouse from the
+    /// app being recorded.
+    public var penEnabled: Bool = false
     public var drawTools = DrawToolKeys()
     public var penUndoHotkey: KeyCombo = PenSettings.defaultUndo
     /// Holding the pen's keys without pressing shows a laser pointer that fades behind.

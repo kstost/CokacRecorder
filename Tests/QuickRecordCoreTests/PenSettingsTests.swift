@@ -22,7 +22,7 @@ final class PenSettingsTests: XCTestCase {
 
     func testDefaultsAndSanitizing() throws {
         let d = AppSettings()
-        XCTAssertTrue(d.penEnabled)
+        XCTAssertFalse(d.penEnabled)
         XCTAssertEqual(d.drawTools[.pen].modifiers, ctrl | opt | cmd)
         var s = d
         s.drawTools[.pen].modifiers = 0
@@ -46,7 +46,8 @@ final class PenSettingsTests: XCTestCase {
     func testRoundTrip() throws {
         var s = AppSettings()
         s.drawTools[.arrow].modifiers = ctrl | shift
-        s.drawTools[.rectangle].enabled = false
+        s.drawTools[.rectangle].enabled = true
+        s.drawTools[.spotlight].enabled = false
         s.drawTools[.pen].color = "#0A84FF"
         s.penNumbering = true
         s.penLineWidth = 9
@@ -58,8 +59,8 @@ final class PenSettingsTests: XCTestCase {
     func testDefaultToolsPickedByExactKeys() {
         let keys = DrawToolKeys()
         XCTAssertEqual(keys.tool(forHeld: ctrl | opt | cmd), .pen)
-        XCTAssertEqual(keys.tool(forHeld: shift), .underline)
-        XCTAssertEqual(keys.tool(forHeld: cmd), .rectangle)
+        XCTAssertNil(keys.tool(forHeld: shift)) // underline starts off
+        XCTAssertNil(keys.tool(forHeld: cmd)) // rectangle starts off
         XCTAssertEqual(keys.tool(forHeld: shift | cmd), .arrow)
         XCTAssertNil(keys.tool(forHeld: ctrl | shift))
         XCTAssertNil(keys.tool(forHeld: opt))
@@ -68,12 +69,25 @@ final class PenSettingsTests: XCTestCase {
 
     func testDisabledToolIsSkipped() {
         var keys = DrawToolKeys()
-        keys[.underline].enabled = false
-        XCTAssertNil(keys.tool(forHeld: shift))
+        keys[.arrow].enabled = false
+        XCTAssertNil(keys.tool(forHeld: shift | cmd))
+    }
+
+    func testSingleKeyToolsStartOffAndWorkOnceOn() {
+        var keys = DrawToolKeys()
+        let singles = DrawTool.allCases.filter { $0.defaultModifiers.nonzeroBitCount == 1 }
+        XCTAssertEqual(Set(singles), [.underline, .rectangle])
+        XCTAssertTrue(singles.allSatisfy { !keys[$0].enabled })
+        XCTAssertTrue(DrawTool.allCases.filter { !singles.contains($0) }.allSatisfy { keys[$0].enabled })
+        keys[.underline].enabled = true
+        keys[.rectangle].enabled = true
+        XCTAssertEqual(keys.tool(forHeld: shift), .underline)
+        XCTAssertEqual(keys.tool(forHeld: cmd), .rectangle)
     }
 
     func testDuplicateKeysTurnLaterToolOff() {
         var keys = DrawToolKeys()
+        keys[.underline].enabled = true
         keys[.arrow].modifiers = shift // same as underline
         let s = keys.sanitized()
         XCTAssertTrue(s[.underline].enabled)
