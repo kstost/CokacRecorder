@@ -17,6 +17,8 @@ import Foundation
 /// - Panning moves a target the view glides after, and the target stops at the screen's
 ///   edges (as they will be once the zoom settles), so the view eases into an edge
 ///   instead of hitting it, and a push to the edge during a zoom still reaches it.
+/// - Recentering (`recenter(on:)`) glides what is at a display point to the middle
+///   (as near as the edges allow) on a slower, softer spring than a pan.
 /// - The view never shows past the screen's edges (no black band).
 /// - Going back to 1× ends in a set time, exactly at 1×. A spring only creeps up on its
 ///   target, and a picture scaled by 1.002 is resampled all over: the whole screen would
@@ -34,6 +36,8 @@ public struct ZoomCamera: Equatable, Sendable {
     /// Spring rates (1/s): about 0.4 s to settle a zoom, 0.3 s a pan.
     public static let zoomRate = 11.0
     public static let panRate = 14.0
+    /// Recentering covers more ground in one go: slower and softer, about 0.6 s.
+    public static let recenterRate = 8.0
     /// A wheel notch zooms by this much; a trackpad's small steps add up smoothly.
     public static let wheelStep = 1.25
     /// Longest frame taken whole: after a stall the motion goes on instead of jumping.
@@ -66,6 +70,9 @@ public struct ZoomCamera: Equatable, Sendable {
     public private(set) var center: CGPoint
     public private(set) var centerTarget: CGPoint
     private var centerVelocity = CGPoint.zero
+    /// The spring the view glides on now: a pan's, or a recentering's until it settles
+    /// or the pointer pans.
+    private var glideRate = ZoomCamera.panRate
 
     public init(size: CGSize) {
         self.size = size
@@ -88,6 +95,12 @@ public struct ZoomCamera: Equatable, Sendable {
     public var offset: CGPoint {
         let l = level
         return CGPoint(x: size.width / 2 - l * center.x, y: size.height / 2 - l * center.y)
+    }
+
+    /// Where screen point `p` shows on the display.
+    public func displayPoint(ofScreen p: CGPoint) -> CGPoint {
+        let o = offset, l = level
+        return CGPoint(x: o.x + l * p.x, y: o.y + l * p.y)
     }
 
     /// The screen point shown at display point `d`.
@@ -131,11 +144,23 @@ public struct ZoomCamera: Equatable, Sendable {
     /// The pointer moved by `delta` with the zoom keys held: the view glides that way, as
     /// far as a view that follows the pointer would (more when zoomed in further).
     public mutating func pan(pointerMoved delta: CGPoint) {
+        glideRate = Self.panRate
         let l = level
         let gain = (l - 1) / l
         centerTarget.x += gain * delta.x
         centerTarget.y += gain * delta.y
         centerTarget = clamped(centerTarget, level: targetLevel)
+    }
+
+    /// Glides what is at display point `d` to the middle of the display, as near as the
+    /// screen's edges allow. Returns that screen point, so whatever rides along (the
+    /// pointer) can follow it to where it ends up.
+    @discardableResult
+    public mutating func recenter(on d: CGPoint) -> CGPoint {
+        let p = screenPoint(atDisplay: d)
+        centerTarget = clamped(p, level: max(level, targetLevel))
+        glideRate = Self.recenterRate
+        return p
     }
 
     // MARK: Motion
@@ -196,8 +221,8 @@ public struct ZoomCamera: Equatable, Sendable {
         // Position: glide after the target.
         var x = Double(center.x), vx = Double(centerVelocity.x)
         var y = Double(center.y), vy = Double(centerVelocity.y)
-        Self.spring(&x, &vx, to: Double(centerTarget.x), rate: Self.panRate, dt: dt)
-        Self.spring(&y, &vy, to: Double(centerTarget.y), rate: Self.panRate, dt: dt)
+        Self.spring(&x, &vx, to: Double(centerTarget.x), rate: glideRate, dt: dt)
+        Self.spring(&y, &vy, to: Double(centerTarget.y), rate: glideRate, dt: dt)
         center = CGPoint(x: x, y: y)
         centerVelocity = CGPoint(x: vx, y: vy)
 
@@ -212,6 +237,7 @@ public struct ZoomCamera: Equatable, Sendable {
            hypot(centerVelocity.x, centerVelocity.y) * after < Self.restSpeed {
             center = centerTarget
             centerVelocity = .zero
+            glideRate = Self.panRate
         }
     }
 

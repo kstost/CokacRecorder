@@ -310,4 +310,54 @@ final class ZoomCameraTests: XCTestCase {
         c.zoom(by: 2)
         XCTAssertEqual(c.anchor(pointer: pointer), pointer)
     }
+
+    func testRecenterGlidesThePointedThingToTheMiddle() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 3)
+        run(&c, seconds: 1.5)
+        let pointer = CGPoint(x: 1100, y: 300)
+        let thing = c.recenter(on: pointer)
+        XCTAssertEqual(c.screenPoint(atDisplay: pointer).x, thing.x, accuracy: 1e-9)
+        var shown: [CGPoint] = []
+        for _ in 0..<90 {
+            c.step(dt: 1 / 60, pointer: c.displayPoint(ofScreen: thing)) // the pointer rides along
+            shown.append(c.displayPoint(ofScreen: thing))
+            assertOnScreen(c)
+        }
+        XCTAssertEqual(shown.last!.x, middle.x, accuracy: 0.05)
+        XCTAssertEqual(shown.last!.y, middle.y, accuracy: 0.05)
+        XCTAssertEqual(c.level, 3, accuracy: 1e-6, "recentering doesn't zoom")
+        XCTAssertLessThan(bend(shown), 0.002, "straight to the middle")
+        // Gentle start and end, and slower than a pan.
+        let steps = zip(shown, shown.dropFirst()).map { hypot($1.x - $0.x, $1.y - $0.y) }
+        XCTAssertLessThan(steps[0], steps[2])
+        XCTAssertGreaterThan(steps.firstIndex(of: steps.max()!)!, 3)
+        XCTAssertLessThan(steps[50], steps.max()! / 10)
+        XCTAssertTrue(c.isAtRest)
+    }
+
+    func testRecenterStopsAtTheEdges() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 2)
+        run(&c, seconds: 1.5, pointer: CGPoint(x: 0, y: 0)) // zoomed into the bottom-left corner
+        let thing = c.recenter(on: CGPoint(x: 40, y: 30)) // something right by that corner
+        run(&c, seconds: 1.5)
+        let shown = c.displayPoint(ofScreen: thing)
+        XCTAssertEqual(c.center.x, size.width / 4, accuracy: 0.05)
+        XCTAssertEqual(c.center.y, size.height / 4, accuracy: 0.05)
+        XCTAssertLessThan(shown.x, middle.x, "as near as the edge allows")
+        assertOnScreen(c)
+    }
+
+    func testPanningTakesOverFromARecenter() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 3)
+        run(&c, seconds: 1.5)
+        c.recenter(on: CGPoint(x: 1300, y: 800))
+        run(&c, seconds: 0.1)
+        c.pan(pointerMoved: CGPoint(x: -100, y: 0))
+        run(&c, seconds: 1.5)
+        XCTAssertTrue(c.isAtRest)
+        assertOnScreen(c)
+    }
 }
