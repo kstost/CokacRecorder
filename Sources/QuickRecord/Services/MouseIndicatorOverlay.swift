@@ -288,7 +288,10 @@ final class MouseIndicatorOverlay {
             penTool = tool
             window?.ignoresMouseEvents = tool == nil
             canvas.setTool(tool)
-            zoom?.setPanning(tool == .zoom)
+            // Let go: nothing left but some of the zoom keys (⌃⌥ up, or ⌥ before ⌃), not
+            // on into another tool's keys.
+            let letGo = tool == nil && held & ~penTools[.zoom].modifiers == 0
+            zoom?.setPanning(tool == .zoom, letGo: letGo)
         }
         if penLaser {
             let global = NSEvent.mouseLocation
