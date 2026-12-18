@@ -155,11 +155,13 @@ final class MouseIndicatorOverlay {
             log.error("Keys not shown: Input Monitoring is not granted")
             return
         }
-        // keyUp, so a release shows at once; flagsChanged, so ⌘ ⌃ ⌥ show the moment they
-        // go down, before any other key.
+        // keyUp, so a release shows at once; flagsChanged, so ⌘ ⌃ ⌥ ⇧, Caps Lock and fn
+        // show the moment they go down, before any other key; system-defined events
+        // (`systemDefinedEvent`), for the media keys, which are no key presses.
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
             | CGEventMask(1 << CGEventType.keyUp.rawValue)
             | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+            | CGEventMask(1 << systemDefinedEvent)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -304,12 +306,74 @@ final class MouseIndicatorOverlay {
         if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
     }
 
-    fileprivate func keyPressed(keyCode: UInt32, flags: CGEventFlags, characters: String?) {
-        held.press(keyCode)
-        heldChanged()
-        // Every key shows the moment it is pressed, drawing's and zoom's included: when ⌃
-        // goes down nobody can tell yet whether it is for ⌃⌥ or for a ⌃-click.
-        indicator?.showKey(KeystrokeFormatter.token(keyCode: keyCode, modifiers: Self.modifiers(of: flags), characters: characters))
+    /// Every key shows the moment it is pressed, none left out (the user's rule,
+    /// 2026-12-18): drawing's and zoom's keys too (when ⌃ goes down nobody can tell yet
+    /// whether it is for ⌃⌥ or for a ⌃-click), and every repeat of a key held down.
+    fileprivate func keyPressed(keyCode: UInt32, flags: CGEventFlags, characters: String?, isRepeat: Bool) {
+        if !isRepeat {
+            held.press(keyCode)
+            heldChanged()
+        }
+        let token = KeystrokeFormatter.token(keyCode: keyCode, modifiers: Self.modifiers(of: flags), characters: characters)
+        if isRepeat { indicator?.showRepeat(token) } else { indicator?.showKey(token) }
+    }
+
+    /// A media or system key (`KeystrokeFormatter.systemKeyName`).
+    fileprivate func systemKeyPressed(_ code: Int, isRepeat: Bool) {
+        guard let name = KeystrokeFormatter.systemKeyName(code) else { return }
+        if isRepeat { indicator?.showRepeat(.key(name)) } else { indicator?.showKey(.key(name)) }
+    }
+
+    /// Modifier keys down, by key code (left and right apart), so a second ⌘ with the
+    /// first still down shows as a press of its own.
+    private var modifierKeysDown = Set<UInt32>()
+
+    private static func modifierKind(of keyCode: UInt32) -> UInt32 {
+        switch keyCode {
+        case 0x37, 0x36: return KeyCombo.Modifier.command
+        case 0x38, 0x3C: return KeyCombo.Modifier.shift
+        case 0x3A, 0x3D: return KeyCombo.Modifier.option
+        case 0x3B, 0x3E: return KeyCombo.Modifier.control
+        default: return 0
+        }
+    }
+
+    /// A modifier key went down or up (flagsChanged), with its key code.
+    fileprivate func modifierKeyChanged(keyCode: UInt32, flags: CGEventFlags) {
+        switch keyCode {
+        case 0x39:
+            // Caps Lock (한/영 on Korean keyboards): every press shows.
+            indicator?.showKey(.key("⇪"))
+            modifiersChanged(flags: flags)
+            return
+        case 0x3F:
+            // fn / 🌐: a cap of its own when it goes down; held while down.
+            if flags.contains(.maskSecondaryFn) {
+                held.press(keyCode)
+                heldChanged()
+                indicator?.showKey(.key("fn"))
+            } else {
+                held.release(keyCode)
+                heldChanged()
+            }
+            return
+        default:
+            break
+        }
+        let before = held.modifiers
+        let now = Self.modifiers(of: flags)
+        let kind = Self.modifierKind(of: keyCode)
+        let wentDown = kind != 0 && !modifierKeysDown.contains(keyCode)
+        if wentDown { modifierKeysDown.insert(keyCode) } else { modifierKeysDown.remove(keyCode) }
+        // A kind no longer down has none of its keys down (a lost release).
+        modifierKeysDown = modifierKeysDown.filter { Self.modifierKind(of: $0) & now != 0 }
+        if wentDown, now == before, now & kind != 0, let token = KeystrokeFormatter.modifiersToken(modifiers: now) {
+            // Its kind was down already (the other side's): a press of its own.
+            heldChanged()
+            indicator?.modifierPressedAgain(token)
+            return
+        }
+        modifiersChanged(flags: flags)
     }
 
     fileprivate func keyReleased(keyCode: UInt32) {
@@ -397,6 +461,9 @@ final class MouseIndicatorOverlay {
 }
 
 /// Listen-only: always passes the event on unchanged. Runs on the main run loop.
+/// `NSEvent.EventType.systemDefined` as a Quartz event type (no `CGEventType` case).
+private let systemDefinedEvent: UInt32 = 14
+
 private func keyTapCallback(
     proxy: CGEventTapProxy,
     type: CGEventType,
@@ -409,23 +476,30 @@ private func keyTapCallback(
     case .tapDisabledByTimeout, .tapDisabledByUserInput:
         MainActor.assumeIsolated { overlay.reenableKeyTap() }
     case .keyDown:
-        // A held key repeats; show the press once.
-        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
-            let flags = event.flags
-            let characters = NSEvent(cgEvent: event)?.characters
-            MainActor.assumeIsolated {
-                overlay.keyPressed(keyCode: keyCode, flags: flags, characters: characters)
-            }
+        // A held key repeats: every repeat is input too, and shows (counted on its cap).
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags
+        let characters = NSEvent(cgEvent: event)?.characters
+        MainActor.assumeIsolated {
+            overlay.keyPressed(keyCode: keyCode, flags: flags, characters: characters, isRepeat: isRepeat)
         }
     case .keyUp:
         let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
         MainActor.assumeIsolated { overlay.keyReleased(keyCode: keyCode) }
     case .flagsChanged:
+        let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
-        MainActor.assumeIsolated { overlay.modifiersChanged(flags: flags) }
+        MainActor.assumeIsolated { overlay.modifierKeyChanged(keyCode: keyCode, flags: flags) }
     default:
-        break
+        // Media keys: system-defined, subtype 8; data1 holds the key, whether it went
+        // down (0xA) or up (0xB), and whether it repeats.
+        guard type.rawValue == systemDefinedEvent, let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { break }
+        let data1 = ns.data1
+        let code = (data1 & 0xFFFF_0000) >> 16
+        let isRepeat = data1 & 0x1 != 0
+        guard (data1 & 0xFF00) >> 8 == 0xA else { break }
+        MainActor.assumeIsolated { overlay.systemKeyPressed(code, isRepeat: isRepeat) }
     }
     return Unmanaged.passUnretained(event)
 }
@@ -809,6 +883,14 @@ private final class IndicatorView: NSView {
 
     func showKey(_ token: KeystrokeToken) {
         changeKeyRow { $0.add(token); return true }
+    }
+
+    func showRepeat(_ token: KeystrokeToken) {
+        changeKeyRow { $0.addRepeat(token); return true }
+    }
+
+    func modifierPressedAgain(_ token: KeystrokeToken) {
+        changeKeyRow { $0.modifierPressedAgain(token); return true }
     }
 
     func modifiersChanged(to modifiers: UInt32, pressed: Bool) {

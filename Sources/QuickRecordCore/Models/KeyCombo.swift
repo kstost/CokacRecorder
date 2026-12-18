@@ -91,6 +91,13 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
         0x29: ";", 0x2A: "\\", 0x2B: ",", 0x2C: "/", 0x2D: "N", 0x2E: "M", 0x2F: ".", 0x30: "⇥",
         0x31: "Space", 0x32: "`", 0x33: "⌫", 0x35: "⎋", 0x4C: "⌤", 0x73: "↖", 0x74: "⇞", 0x75: "⌦",
         0x77: "↘", 0x79: "⇟", 0x7B: "←", 0x7C: "→", 0x7D: "↓", 0x7E: "↑",
+        // Keypad, so ⌘ with a keypad key reads as a key, not "Key83".
+        0x41: "Keypad .", 0x43: "Keypad *", 0x45: "Keypad +", 0x47: "⌧", 0x4B: "Keypad /",
+        0x4E: "Keypad -", 0x51: "Keypad =", 0x52: "Keypad 0", 0x53: "Keypad 1",
+        0x54: "Keypad 2", 0x55: "Keypad 3", 0x56: "Keypad 4", 0x57: "Keypad 5",
+        0x58: "Keypad 6", 0x59: "Keypad 7", 0x5B: "Keypad 8", 0x5C: "Keypad 9",
+        // ISO and JIS keyboards, and Help.
+        0x0A: "§", 0x5D: "¥", 0x5E: "_", 0x5F: "Keypad ,", 0x66: "英数", 0x68: "かな", 0x72: "Help",
     ]
 
     private static let functionKeyNames: [UInt32: String] = [

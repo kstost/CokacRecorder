@@ -770,6 +770,50 @@ final class KeystrokeTests: XCTestCase {
         var s = AppSettings(); s.showsKeystrokes = false
         XCTAssertFalse(try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s)).showsKeystrokes)
     }
+
+    func testHeldDownRepeatsAllShow() {
+        var strip = KeystrokeStrip()
+        strip.add(.text("a"))
+        strip.addRepeat(.text("a"))
+        strip.addRepeat(.text("a"))
+        XCTAssertEqual(strip.tokens, [.text("aaa")], "every repeated letter is in the text")
+        strip.add(.key("⌫"))
+        for _ in 0..<11 { strip.addRepeat(.key("⌫")) }
+        XCTAssertEqual(strip.tokens, [.text("aaa"), .key("⌫ ×12")], "a held key counts on its cap")
+        strip.add(.key("⌫"))
+        XCTAssertEqual(strip.tokens, [.text("aaa"), .key("⌫ ×12"), .key("⌫")], "a new press is a new cap")
+        // A repeat that doesn't follow its own key (the row was cleared, a modifier came
+        // between) still shows.
+        strip.holdModifiers(.key("⌘"))
+        strip.addRepeat(.key("→"))
+        XCTAssertEqual(strip.tokens.last, .key("→"))
+        strip.clear()
+        strip.addRepeat(.key("↓"))
+        XCTAssertEqual(strip.tokens, [.key("↓")])
+    }
+
+    func testTheSameModifierPressedAgainGetsItsOwnCap() {
+        var strip = KeystrokeStrip()
+        strip.modifiersChanged(to: M.command, pressed: true)
+        strip.modifierPressedAgain(.key("⌘")) // right ⌘ with left ⌘ still down
+        XCTAssertEqual(strip.tokens, [.key("⌘"), .key("⌘")])
+        strip.add(.key("⌘C"))
+        XCTAssertEqual(strip.tokens, [.key("⌘"), .key("⌘C")], "the shortcut takes the held cap's place")
+    }
+
+    func testMediaKeysHaveCaps() {
+        XCTAssertEqual(KeystrokeFormatter.systemKeyName(0), "🔊")
+        XCTAssertEqual(KeystrokeFormatter.systemKeyName(7), "🔇")
+        XCTAssertEqual(KeystrokeFormatter.systemKeyName(16), "⏯")
+        XCTAssertNil(KeystrokeFormatter.systemKeyName(4), "Caps Lock shows from its key, once")
+        XCTAssertEqual(KeystrokeFormatter.systemKeyName(99), "Key S99", "an unknown one still shows")
+    }
+
+    func testKeypadAndOtherKeysHaveNames() {
+        XCTAssertEqual(KeyCombo(keyCode: 0x53, modifiers: M.command).displayString, "⌘Keypad 1")
+        XCTAssertEqual(KeyCombo(keyCode: 0x68, modifiers: 0).displayString, "かな")
+        XCTAssertEqual(KeyCombo.keyName(for: 0xEE), "Key238", "an unknown key still shows")
+    }
 }
 
 @MainActor

@@ -43,6 +43,33 @@ public enum KeystrokeFormatter {
         return .key(combo.displayString)
     }
 
+    /// The cap for a media or system key (volume, brightness, playback, keyboard light,
+    /// eject…), from its `NX_KEYTYPE_*` number: these come as system-defined events, not
+    /// key presses. Nil only for Caps Lock, which shows from its own key press. Unknown
+    /// ones still show, by number.
+    public static func systemKeyName(_ code: Int) -> String? {
+        switch code {
+        case 0: return "🔊"   // volume up
+        case 1: return "🔉"   // volume down
+        case 2: return "🔆"   // brightness up
+        case 3: return "🔅"   // brightness down
+        case 4: return nil    // Caps Lock: shown as ⇪ from its key
+        case 5: return "Help"
+        case 6: return "⏻"   // power
+        case 7: return "🔇"   // mute
+        case 10: return "⌧"  // Num Lock
+        case 14: return "⏏"  // eject
+        case 15: return "Mirror"
+        case 16: return "⏯"
+        case 17, 19: return "⏭"
+        case 18, 20: return "⏮"
+        case 21: return "⌨︎🔆" // keyboard light up
+        case 22: return "⌨︎🔅" // keyboard light down
+        case 23: return "⌨︎"   // keyboard light on/off
+        default: return "Key S\(code)"
+        }
+    }
+
     /// The cap for modifiers held down with no other key yet: "⌘", "⇧⌘", "⌃⌥", "⇧".
     /// Every key shows the moment it is pressed (the user's rule, 2026-12-18), ⇧ alone
     /// too: typing a capital doesn't break up the text, since the letter takes the ⇧
@@ -62,6 +89,10 @@ public struct KeystrokeStrip: Equatable, Sendable {
     /// Whether the last token is the modifiers held right now (`holdModifiers`): the next
     /// key replaces it, so ⌘ then C shows one "⌘C" cap, not "⌘" and "⌘C".
     public private(set) var holdsModifiers = false
+    /// The key the last cap is, and how many times it has been pressed in a row by
+    /// holding it down (`addRepeat`).
+    private var repeating: String?
+    private var repeatCount = 1
     public let maxTokens: Int
     public let maxTextLength: Int
 
@@ -79,7 +110,21 @@ public struct KeystrokeStrip: Equatable, Sendable {
         } else {
             tokens.append(token)
         }
+        if case .key(let name) = token { repeating = name } else { repeating = nil }
+        repeatCount = 1
         trim()
+    }
+
+    /// A key held down repeating (the system's key repeat): every repeat is input too,
+    /// so none is left out. Typed text runs on ("aaaa"); any other key counts on its
+    /// cap ("⌫ ×12") rather than filling the row with copies.
+    public mutating func addRepeat(_ token: KeystrokeToken) {
+        guard case .key(let name) = token, name == repeating, !holdsModifiers, case .key? = tokens.last else {
+            add(token)
+            return
+        }
+        repeatCount += 1
+        tokens[tokens.count - 1] = .key("\(name) ×\(repeatCount)")
     }
 
     /// Shows the modifiers held right now (`KeystrokeFormatter.modifiersToken`) as the
@@ -88,7 +133,15 @@ public struct KeystrokeStrip: Equatable, Sendable {
         dropHeldModifiers()
         tokens.append(token)
         holdsModifiers = true
+        repeating = nil
         trim()
+    }
+
+    /// A modifier went down whose kind was already held (right ⌘ with left ⌘ down): a
+    /// press of its own, so it gets a cap of its own instead of merging into the one up.
+    public mutating func modifierPressedAgain(_ token: KeystrokeToken) {
+        holdsModifiers = false
+        holdModifiers(token)
     }
 
     /// Every modifier is up: the cap stays as pressed, and the next key comes after it.
@@ -127,6 +180,7 @@ public struct KeystrokeStrip: Equatable, Sendable {
     public mutating func clear() {
         tokens.removeAll()
         holdsModifiers = false
+        repeating = nil
     }
 
     private mutating func dropHeldModifiers() {
