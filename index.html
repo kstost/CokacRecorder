@@ -1370,9 +1370,10 @@ function tokenFor(e) {
   return null;
 }
 
-/** The cap for ⌘ ⌃ ⌥ held with no other key yet (KeystrokeFormatter.modifiersToken); ⇧ alone has none. */
+/** The cap for modifiers held with no other key yet (KeystrokeFormatter.modifiersToken), ⇧ alone too:
+ *  every key shows the moment it is pressed, and a capital takes the ⇧ cap's place in the text. */
 function modsToken(e) {
-  if (!(e.metaKey || e.ctrlKey || e.altKey)) return null;
+  if (!(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) return null;
   return { k: "key", s: (e.ctrlKey ? "⌃" : "") + (e.altKey ? "⌥" : "") + (e.shiftKey ? "⇧" : "") + (e.metaKey ? "⌘" : "") };
 }
 
@@ -1513,8 +1514,8 @@ class Strip {
   holdMods(tok) { this.dropMods(); this.tokens.push({ ...tok }); this.holdsMods = true; this.trim(); }
   releaseMods() { this.holdsMods = false; }
   /** KeystrokeStrip.modifiersChanged: the cap follows the modifiers held, "⌃" → "⌃⌥" → "⌃"
-   *  as ⌥ goes down and up; a shortcut already made stays; with none of ⌘ ⌃ ⌥ left the cap
-   *  stays as last shown. tok: modsToken for the modifiers now down; pressed: one went down.
+   *  as ⌥ goes down and up; a shortcut already made stays; with none left the cap stays as
+   *  last shown. tok: modsToken for the modifiers now down; pressed: one went down.
    *  Returns whether the row changed. */
   modsChanged(tok, pressed) {
     if (!tok) { this.releaseMods(); return false; }
@@ -1815,11 +1816,10 @@ const stage = (() => {
   $("#demoBtn").addEventListener("click", () => { userTookOver = false; runDemo(); });
 
   // ---- Keyboard (live) ----
-  // Keys down right now, by e.code. ⇧ alone does not count as held: it has no cap.
+  // Keys down right now, by e.code; ⇧ alone counts like any other (HeldKeys.isHolding).
   const down = new Set();
-  const SHOWN_MODS = new Set(["MetaLeft", "MetaRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight"]);
   const isMod = c => /^(Meta|Control|Alt|Shift)(Left|Right)$/.test(c);
-  const holding = () => [...down].some(c => !isMod(c) || SHOWN_MODS.has(c));
+  const holding = () => down.size > 0;
   // ⌃ ⌥ ⇧ ⌘ down at the last modifier event, as flags: as in the app (HeldKeys.setModifiers),
   // "pressed" means a modifier went down that was not down before, so the second ⌘ of
   // left and right is not a new press.

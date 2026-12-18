@@ -43,12 +43,14 @@ public enum KeystrokeFormatter {
         return .key(combo.displayString)
     }
 
-    /// The cap for modifiers held down with no other key yet: "⌘", "⇧⌘", "⌃⌥".
-    /// Nil when none of ⌘ ⌃ ⌥ is held: ⇧ alone is how capitals are typed, and a ⇧ cap
-    /// popping up before every capital would break up typed text.
+    /// The cap for modifiers held down with no other key yet: "⌘", "⇧⌘", "⌃⌥", "⇧".
+    /// Every key shows the moment it is pressed (the user's rule, 2026-12-18), ⇧ alone
+    /// too: typing a capital doesn't break up the text, since the letter takes the ⇧
+    /// cap's place and joins the run before it (`KeystrokeStrip.add`). Nil when none is
+    /// held.
     public static func modifiersToken(modifiers: UInt32) -> KeystrokeToken? {
-        let combo = KeyCombo(keyCode: 0, modifiers: modifiers)
-        guard combo.hasCommand || combo.hasControl || combo.hasOption else { return nil }
+        let combo = KeyCombo(keyCode: 0, modifiers: modifiers & KeyCombo.Modifier.all)
+        guard combo.modifiers != 0 else { return nil }
         return .key(combo.modifierSymbols)
     }
 }
@@ -100,8 +102,7 @@ public struct KeystrokeStrip: Equatable, Sendable {
     /// - one came up and the last cap is still modifiers alone: it shows the ones left
     ///   ("⌃⌥" → "⌃");
     /// - one came up after a shortcut was made ("⌃⌥K"): the shortcut stays as made;
-    /// - none of ⌘ ⌃ ⌥ is left (all up, or ⇧ alone, which has no cap): the cap stays
-    ///   as last shown and the next key comes after it.
+    /// - none is left: the cap stays as last shown and the next key comes after it.
     /// - Parameters:
     ///   - modifiers: Carbon modifier flags now down, as `KeyCombo.Modifier`.
     ///   - pressed: whether a modifier went down that was not down before
@@ -193,10 +194,9 @@ public struct HeldKeys: Equatable, Sendable {
         modifiers = 0
     }
 
-    /// ⇧ alone does not count: it has no cap of its own (`KeystrokeFormatter.modifiersToken`).
+    /// ⇧ alone counts too: it has its cap like any other (`KeystrokeFormatter.modifiersToken`).
     public var isHolding: Bool {
-        let shown = KeyCombo.Modifier.command | KeyCombo.Modifier.control | KeyCombo.Modifier.option
-        return !keyCodes.isEmpty || modifiers & shown != 0
+        !keyCodes.isEmpty || modifiers & KeyCombo.Modifier.all != 0
     }
 }
 

@@ -548,7 +548,7 @@ final class KeystrokeTests: XCTestCase {
         XCTAssertEqual(KeystrokeFormatter.modifiersToken(modifiers: M.command), .key("⌘"))
         XCTAssertEqual(KeystrokeFormatter.modifiersToken(modifiers: M.command | M.shift), .key("⇧⌘"))
         XCTAssertEqual(KeystrokeFormatter.modifiersToken(modifiers: M.control | M.option), .key("⌃⌥"))
-        XCTAssertNil(KeystrokeFormatter.modifiersToken(modifiers: M.shift), "⇧ alone types capitals")
+        XCTAssertEqual(KeystrokeFormatter.modifiersToken(modifiers: M.shift), .key("⇧"), "every key shows when pressed")
         XCTAssertNil(KeystrokeFormatter.modifiersToken(modifiers: 0))
     }
 
@@ -590,23 +590,38 @@ final class KeystrokeTests: XCTestCase {
         XCTAssertEqual(strip.tokens, [.key("⌃⌥K"), .key("⌃⌥")])
     }
 
-    func testOnlyShiftLeftKeepsTheLastCap() {
+    func testOnlyShiftLeftShowsShift() {
         var strip = KeystrokeStrip()
         strip.modifiersChanged(to: M.command, pressed: true)
         strip.modifiersChanged(to: M.command | M.shift, pressed: true)
         XCTAssertEqual(strip.tokens, [.key("⇧⌘")])
-        XCTAssertFalse(strip.modifiersChanged(to: M.shift, pressed: false), "⌘ up, ⇧ alone has no cap")
-        XCTAssertEqual(strip.tokens, [.key("⇧⌘")])
-        XCTAssertFalse(strip.holdsModifiers)
-        strip.add(.text("A"))
-        XCTAssertEqual(strip.tokens, [.key("⇧⌘"), .text("A")])
+        XCTAssertTrue(strip.modifiersChanged(to: M.shift, pressed: false), "⌘ up, ⇧ still down")
+        XCTAssertEqual(strip.tokens, [.key("⇧")])
+        XCTAssertTrue(strip.holdsModifiers)
+        XCTAssertFalse(strip.modifiersChanged(to: 0, pressed: false))
+        XCTAssertEqual(strip.tokens, [.key("⇧")], "stays as pressed once let go")
+    }
+
+    func testShiftShowsAtOnceAndACapitalTakesItsPlace() {
+        var strip = KeystrokeStrip()
+        strip.add(.text("hi "))
+        XCTAssertTrue(strip.modifiersChanged(to: M.shift, pressed: true), "⇧ shows the moment it goes down")
+        XCTAssertEqual(strip.tokens, [.text("hi "), .key("⇧")])
+        strip.add(KeystrokeFormatter.token(keyCode: 0x04, modifiers: M.shift, characters: "H"))
+        XCTAssertEqual(strip.tokens, [.text("hi H")], "the capital joins the text: no break")
+        strip.add(KeystrokeFormatter.token(keyCode: 0x0E, modifiers: M.shift, characters: "E"))
+        XCTAssertFalse(strip.modifiersChanged(to: 0, pressed: false))
+        XCTAssertEqual(strip.tokens, [.text("hi HE")])
+        // ⇧-click: ⇧ alone, then let go.
+        XCTAssertTrue(strip.modifiersChanged(to: M.shift, pressed: true))
+        strip.modifiersChanged(to: 0, pressed: false)
+        XCTAssertEqual(strip.tokens, [.text("hi HE"), .key("⇧")])
     }
 
     func testUnchangedModifiersRedrawNothing() {
         var strip = KeystrokeStrip()
         strip.modifiersChanged(to: M.command, pressed: true)
         XCTAssertFalse(strip.modifiersChanged(to: M.command, pressed: false), "Caps Lock and the like")
-        XCTAssertFalse(strip.modifiersChanged(to: M.shift, pressed: true), "⇧ alone")
         XCTAssertEqual(strip.tokens, [.key("⌘")])
     }
 
@@ -624,7 +639,7 @@ final class KeystrokeTests: XCTestCase {
         XCTAssertTrue(held.isHolding)
         XCTAssertTrue(held.setModifiers(M.command | M.shift), "⇧ went down")
         XCTAssertFalse(held.setModifiers(M.shift), "only a release")
-        XCTAssertFalse(held.isHolding, "⇧ alone has no cap")
+        XCTAssertTrue(held.isHolding, "⇧ alone is held like any other")
         held.setModifiers(0)
 
         held.press(0x02)
