@@ -171,4 +171,71 @@ final class ZoomCameraTests: XCTestCase {
         c.step(dt: 2, pointer: middle) // the app was busy for two seconds
         XCTAssertLessThan(c.level, 1.5, "goes on from where it was instead of jumping to the end")
     }
+
+    /// Going back to 1× from `level`: the levels, frame by frame, until at rest.
+    private func exitLevels(from level: Double, hz: Double = 60) -> (levels: [Double], camera: ZoomCamera) {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: level)
+        run(&c, seconds: 1.5, hz: hz)
+        XCTAssertTrue(c.zoomToNormal())
+        var levels: [Double] = []
+        while !(c.isAtRest && !c.isZoomed), levels.count < Int(5 * hz) {
+            c.step(dt: 1 / hz, pointer: CGPoint(x: 300, y: 700))
+            levels.append(c.level)
+        }
+        return (levels, c)
+    }
+
+    func testBackToNormalDoesNotLingerJustAboveOneTimes() {
+        for (from, hz) in [(2.0, 60.0), (5.0, 60.0), (1.3, 60.0), (2.0, 120.0)] {
+            let (levels, c) = exitLevels(from: from, hz: hz)
+            // Just above 1× the whole picture is resampled and looks soft: pass through.
+            let soft = Double(levels.filter { $0 > 1 && $0 < 1.01 }.count) / hz
+            XCTAssertLessThan(soft, 0.12, "from \(from)× at \(hz) Hz")
+            XCTAssertLessThan(Double(levels.count) / hz, 0.75, "whole way back from \(from)×")
+            XCTAssertEqual(levels.last, 1)
+            XCTAssertEqual(c.offset, .zero)
+            // Always on the way down, never under 1×.
+            XCTAssertTrue(zip(levels, levels.dropFirst()).allSatisfy { $0 >= $1 - 1e-12 })
+            XCTAssertGreaterThanOrEqual(levels.min()!, 1)
+        }
+    }
+
+    func testLandingTakesOverWithoutAKink() {
+        let (levels, _) = exitLevels(from: 3)
+        let speeds = zip(levels, levels.dropFirst()).map { log($0) - log($1) }
+        // From the spring's last stretch through the hand-over (at `landingFrom`) to 1×,
+        // the speed changes by only a little from frame to frame.
+        let near = speeds.indices.filter { levels[$0 + 1] < 1.1 }
+        let jumps = zip(near, near.dropFirst()).map { abs(speeds[$1] - speeds[$0]) }
+        XCTAssertLessThan(jumps.max()!, 0.002)
+        XCTAssertLessThan(speeds[speeds.count - 2], speeds.max()! / 10, "slows right down into 1×")
+    }
+
+    func testLandingFromRestJustAboveOne() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 1.03)
+        run(&c, seconds: 2)
+        c.zoomToNormal()
+        let levels = run(&c, seconds: ZoomCamera.landingTime + 0.05)
+        XCTAssertLessThan(levels[1] - 1, levels[0] - 1, "on the way")
+        XCTAssertLessThan(1.03 - levels[0], levels[0] - levels[1], "starts gently")
+        XCTAssertEqual(c.level, 1)
+        XCTAssertTrue(c.isAtRest)
+    }
+
+    func testZoomingInDuringTheLandingCarriesOn() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 2)
+        run(&c, seconds: 1.5)
+        c.zoomToNormal()
+        var levels = run(&c, seconds: 0.5) // into the landing
+        XCTAssertLessThan(levels.last!, ZoomCamera.landingFrom)
+        c.zoom(by: 2)
+        levels += run(&c, seconds: 1)
+        let speeds = zip(levels, levels.dropFirst()).map { log($1) - log($0) }
+        let jumps = zip(speeds, speeds.dropFirst()).map { abs($1 - $0) }
+        XCTAssertLessThan(jumps.max()!, 0.02)
+        XCTAssertEqual(c.level, 2, accuracy: 1e-3)
+    }
 }

@@ -13,6 +13,11 @@ import Foundation
 ///   edges (as they will be once the zoom settles), so the view eases into an edge
 ///   instead of hitting it, and a push to the edge during a zoom still reaches it.
 /// - The view never shows past the screen's edges (no black band).
+/// - Going back to 1× ends in a set time, exactly at 1×. A spring only creeps up on its
+///   target, and a picture scaled by 1.002 is resampled all over: the whole screen would
+///   look still but soft for half a second before the real one came back. So the last
+///   few percent are a short curve that takes over the spring's speed (no kink) and
+///   lands at 1× with none.
 ///
 /// Coordinates are the display's own points, origin at the bottom left (AppKit).
 public struct ZoomCamera: Equatable, Sendable {
@@ -28,6 +33,20 @@ public struct ZoomCamera: Equatable, Sendable {
     /// is the same as there: nobody can see the rest of the way.
     static let restDistance = 0.05
     static let restSpeed = 1.0
+    /// Going back to 1×, the last stretch from this level is the landing curve, which
+    /// takes at most `landingTime` seconds.
+    public static let landingFrom = 1.04
+    public static let landingTime = 0.2
+
+    /// The last stretch to 1×: a cubic from where the level was, at the speed it had,
+    /// to 1× at rest.
+    private struct Landing: Equatable, Sendable {
+        let from: Double
+        let speed: Double
+        let duration: Double
+        var elapsed = 0.0
+    }
+    private var landing: Landing?
 
     public let size: CGSize
     /// ln(level), now and where it is going, and how fast it moves.
@@ -53,7 +72,7 @@ public struct ZoomCamera: Equatable, Sendable {
 
     /// Nothing moving.
     public var isAtRest: Bool {
-        logLevel == logTarget && logVelocity == 0 && center == centerTarget && centerVelocity == .zero
+        logLevel == logTarget && logVelocity == 0 && landing == nil && center == centerTarget && centerVelocity == .zero
     }
 
     /// Where the picture of the screen goes: screen point p shows at offset + level·p.
@@ -78,6 +97,7 @@ public struct ZoomCamera: Equatable, Sendable {
         let next = min(max(logTarget + log(factor), 0), log(Self.maxLevel))
         guard abs(next - logTarget) > 1e-6 else { return false }
         logTarget = next
+        if next != 0 { landing = nil } // zooming again: the spring goes on from here
         return true
     }
 
@@ -116,12 +136,35 @@ public struct ZoomCamera: Equatable, Sendable {
         // Level: the point under the pointer stays put, and the pan target moves with it
         // so the zoom doesn't read as a pan.
         let before = level
-        Self.spring(&logLevel, &logVelocity, to: logTarget, rate: Self.zoomRate, dt: dt)
-        // A change of ln(level) by d moves the screen's far edge by about d·side.
-        let side = Double(max(size.width, size.height))
-        if abs(logLevel - logTarget) * side < Self.restDistance, abs(logVelocity) * side < Self.restSpeed {
-            logLevel = logTarget
-            logVelocity = 0
+        if landing == nil, logTarget == 0, logLevel > 0, logLevel <= log(Self.landingFrom), logVelocity <= 0 {
+            // Short enough not to overshoot: the cubic stays on its way while its start
+            // speed is at most three times the average.
+            let fits = logVelocity < 0 ? 3 * logLevel / -logVelocity : Self.landingTime
+            landing = Landing(from: logLevel, speed: logVelocity, duration: max(min(Self.landingTime, fits), 1e-3))
+        }
+        if var l = landing {
+            l.elapsed = min(l.elapsed + dt, l.duration)
+            let u = l.elapsed / l.duration
+            // Hermite: from (from, speed) to (0, 0).
+            let h00 = 2 * u * u * u - 3 * u * u + 1, h10 = u * u * u - 2 * u * u + u
+            let d00 = 6 * u * u - 6 * u, d10 = 3 * u * u - 4 * u + 1
+            logLevel = h00 * l.from + h10 * l.duration * l.speed
+            logVelocity = d00 * l.from / l.duration + d10 * l.speed
+            if l.elapsed >= l.duration {
+                logLevel = 0
+                logVelocity = 0
+                landing = nil
+            } else {
+                landing = l
+            }
+        } else {
+            Self.spring(&logLevel, &logVelocity, to: logTarget, rate: Self.zoomRate, dt: dt)
+            // A change of ln(level) by d moves the screen's far edge by about d·side.
+            let side = Double(max(size.width, size.height))
+            if abs(logLevel - logTarget) * side < Self.restDistance, abs(logVelocity) * side < Self.restSpeed {
+                logLevel = logTarget
+                logVelocity = 0
+            }
         }
         let after = level
         if after != before {
