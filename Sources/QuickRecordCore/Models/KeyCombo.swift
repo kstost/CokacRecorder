@@ -23,6 +23,7 @@ public struct KeyCombo: Codable, Equatable, Hashable, Sendable {
     /// Virtual key codes used here (`kVK_*` in Carbon.HIToolbox).
     public enum Key {
         public static let r: UInt32 = 0x0F
+        public static let z: UInt32 = 0x06
         public static let f: UInt32 = 0x03
         public static let c: UInt32 = 0x08
         public static let escape: UInt32 = 0x35

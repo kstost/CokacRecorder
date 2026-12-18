@@ -103,6 +103,18 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var openFolderHotkeyEnabled: Bool = true
     public var copyLastHotkey: KeyCombo = .copyLast
     public var copyLastHotkeyEnabled: Bool = true
+    /// Drawing while recording (`DrawTool`): hold a tool's keys (`drawTools`) and drag.
+    /// Off until turned on in Settings: while on, the tools' keys take the mouse from the
+    /// app being recorded.
+    public var penEnabled: Bool = false
+    public var drawTools = DrawToolKeys()
+    public var penUndoHotkey: KeyCombo = PenSettings.defaultUndo
+    /// Holding the pen's keys without pressing shows a laser pointer that fades behind.
+    public var penLaser: Bool = true
+    /// ①②③ next to each drawing, for steps. Off by default: one drawing needs no number.
+    public var penNumbering: Bool = false
+    public var penLineWidth: Int = PenSettings.defaultLineWidth
+    public var penClearDelay: Int = PenSettings.defaultClearDelay
     /// Automatic cleanup (at launch, before and after each recording). When off nothing
     /// is deleted automatically and the storage limit does not block recording.
     /// Folder for finished recordings, chosen by the user; nil for the default
@@ -130,6 +142,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         // A new key, so the `hevc` stored while it was the default is not carried over.
         case videoCodec = "videoCodecV2"
         case keystrokePosition, keystrokeFontSize
+        case penEnabled, drawTools, penUndoHotkey, penLaser, penNumbering, penLineWidth, penClearDelay
         case autoCleanup, retentionDays, maxStorageBytes, hasCompletedOnboarding, recordingsFolderPath, minimumFreeBytes
     }
 
@@ -159,6 +172,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         openFolderHotkeyEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .openFolderHotkeyEnabled)) ?? d.openFolderHotkeyEnabled
         copyLastHotkey = (try? c.decodeIfPresent(KeyCombo.self, forKey: .copyLastHotkey)) ?? d.copyLastHotkey
         copyLastHotkeyEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .copyLastHotkeyEnabled)) ?? d.copyLastHotkeyEnabled
+        penEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .penEnabled)) ?? d.penEnabled
+        drawTools = (try? c.decodeIfPresent(DrawToolKeys.self, forKey: .drawTools)) ?? d.drawTools
+        penUndoHotkey = (try? c.decodeIfPresent(KeyCombo.self, forKey: .penUndoHotkey)) ?? d.penUndoHotkey
+        penLaser = (try? c.decodeIfPresent(Bool.self, forKey: .penLaser)) ?? d.penLaser
+        penNumbering = (try? c.decodeIfPresent(Bool.self, forKey: .penNumbering)) ?? d.penNumbering
+        penLineWidth = (try? c.decodeIfPresent(Int.self, forKey: .penLineWidth)) ?? d.penLineWidth
+        penClearDelay = (try? c.decodeIfPresent(Int.self, forKey: .penClearDelay)) ?? d.penClearDelay
         autoCleanup = (try? c.decodeIfPresent(Bool.self, forKey: .autoCleanup)) ?? d.autoCleanup
         retentionDays = (try? c.decodeIfPresent(Int.self, forKey: .retentionDays)) ?? d.retentionDays
         maxStorageBytes = (try? c.decodeIfPresent(Int64.self, forKey: .maxStorageBytes)) ?? d.maxStorageBytes
@@ -184,6 +204,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         if let path = s.recordingsFolderPath, path.isEmpty || !path.hasPrefix("/") { s.recordingsFolderPath = nil }
         let sizes = AppSettings.keystrokeFontSizes
         s.keystrokeFontSize = min(max(s.keystrokeFontSize, sizes.lowerBound), sizes.upperBound)
+        s.drawTools = s.drawTools.sanitized()
+        if s.penUndoHotkey.validate() != nil { s.penUndoHotkey = PenSettings.defaultUndo }
+        let widths = PenSettings.lineWidths
+        s.penLineWidth = min(max(s.penLineWidth, widths.lowerBound), widths.upperBound)
+        if !PenSettings.clearDelayChoices.contains(s.penClearDelay) { s.penClearDelay = PenSettings.defaultClearDelay }
         return s
     }
 

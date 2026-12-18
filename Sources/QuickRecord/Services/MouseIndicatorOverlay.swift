@@ -20,7 +20,11 @@ private let log = Logger(subsystem: "com.cokac.CokacRecorder", category: "InputO
 /// without it the keys are skipped and recording goes on. macOS does not pass keys typed
 /// into password fields (secure input) to event taps, so those never show.
 /// The overlay window ignores the mouse and never becomes key, so it changes nothing for
-/// the app being used. It is recorded because ScreenRecordingService excludes
+/// the app being used — except while the pen keys (Settings › Shortcut › Draw on screen,
+/// ⌃⌥⌘ by default) are held: then it takes the mouse, a drag draws a line
+/// (`PenCanvasView`) and the app underneath gets no click or drag. The keys are read by
+/// polling the modifier state, which needs no permission. The panel is non-activating,
+/// so drawing does not take focus from the app being used. It is recorded because ScreenRecordingService excludes
 /// CokacRecorder's other windows one by one instead of the whole app.
 @MainActor
 final class MouseIndicatorOverlay {
@@ -32,6 +36,24 @@ final class MouseIndicatorOverlay {
     private var keyTap: CFMachPort?
     private var keyTapSource: CFRunLoopSource?
     private var activeDisplayID: UInt32?
+    private var canvas: PenCanvasView?
+    private var penPoll: Timer?
+    private var penTool: DrawTool?
+    /// ⌘Z removes the last drawing, held only while something drawn is on screen so
+    /// that otherwise ⌘Z still reaches the app being used.
+    private let undoHotkey = HotkeyService(id: 90)
+    /// Settings › Draw on screen › Undo; ⌘Z by default.
+    private var undoCombo = PenSettings.defaultUndo
+    /// The tools' keys, read when drawing starts.
+    private var penTools = DrawToolKeys()
+    private var penLaser = false
+    /// Where the overlay's screen starts in global coordinates.
+    private var screenOrigin: NSPoint = .zero
+    /// Scrolling, swiping or zooming changes what is under the drawings: they go.
+    private var scrollMonitor: Any?
+    private var clearObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    /// The whole screen zoomed around the pointer (`DrawTool.zoom`, ⌃⌥ + wheel).
+    private var zoom: ScreenZoom?
 
     init(coordinator: RecordingCoordinator, settings: SettingsStore) {
         self.coordinator = coordinator
@@ -52,9 +74,10 @@ final class MouseIndicatorOverlay {
 
     private var showsMouse: Bool { settings.settings.showsCursor && settings.settings.showsMouseClicks }
     private var showsKeys: Bool { settings.settings.showsKeystrokes }
+    private var usesPen: Bool { settings.settings.penEnabled }
 
     private func update() {
-        if case .recording(let info) = coordinator.phase, showsMouse || showsKeys {
+        if case .recording(let info) = coordinator.phase, showsMouse || showsKeys || usesPen {
             if activeDisplayID != info.displayID { start(displayID: info.displayID) }
         } else if activeDisplayID != nil {
             stop()
@@ -67,7 +90,12 @@ final class MouseIndicatorOverlay {
             log.error("No screen for display \(displayID, privacy: .public)")
             return
         }
-        let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        // A non-activating panel: while drawing it takes the mouse without becoming the
+        // active app, so the app being used keeps focus.
+        let window = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.hidesOnDeactivate = false
+        window.becomesKeyOnlyIfNeeded = true
+        window.isFloatingPanel = true
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -89,6 +117,7 @@ final class MouseIndicatorOverlay {
 
         if showsMouse { startMouse(origin: screen.frame.origin, view: view) }
         if showsKeys { startKeys() }
+        if usesPen { startPen(in: view) }
         log.notice("Input overlay on for display \(displayID, privacy: .public) (mouse \(self.showsMouse, privacy: .public), keys \(self.keyTap != nil, privacy: .public))")
     }
 
@@ -137,6 +166,114 @@ final class MouseIndicatorOverlay {
         keyTapSource = source
     }
 
+    private func startPen(in view: NSView) {
+        let s = settings.settings
+        let canvas = PenCanvasView(frame: view.bounds)
+        canvas.autoresizingMask = [.width, .height]
+        canvas.colors = Dictionary(uniqueKeysWithValues: DrawTool.allCases.map { tool in
+            let c = s.drawTools.color(of: tool)
+            return (tool, NSColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1))
+        })
+        canvas.lineWidth = CGFloat(s.penLineWidth)
+        canvas.clearDelay = TimeInterval(s.penClearDelay)
+        canvas.numbering = s.penNumbering
+        canvas.backingScale = window?.backingScaleFactor ?? 2
+        view.addSubview(canvas)
+        self.canvas = canvas
+        penTools = s.drawTools
+        penLaser = s.penLaser
+        undoCombo = s.penUndoHotkey
+        screenOrigin = window?.frame.origin ?? .zero
+        canvas.onStrokeEnded = { [weak self] in self?.pollPen() }
+        canvas.onStrokesChanged = { [weak self] count in self?.updateUndoHotkey(hasStrokes: count > 0) }
+        undoHotkey.onPress = { [weak canvas] in canvas?.undoLast() }
+        if s.drawTools[.zoom].enabled, let screen = window?.screen, let displayID = activeDisplayID {
+            let zoom = ScreenZoom(screen: screen, displayID: displayID, below: window)
+            // Recorded like the other overlays, so the video zooms with the screen.
+            zoom.onWindow = { number, shown in
+                if shown { Self.overlayWindowNumbers.insert(number) } else { Self.overlayWindowNumbers.remove(number) }
+            }
+            // A new zoom level moves everything under the drawings: they go.
+            zoom.onChange = { [weak canvas] in canvas?.clearQuickly() }
+            canvas.onZoom = { [weak zoom] input in zoom?.handle(input) }
+            self.zoom = zoom
+        }
+        // 60 times a second: a cheap read of the modifier state, so drawing turns on as
+        // soon as the keys go down, before the first press; it also moves the laser.
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollPen() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        penPoll = timer
+
+        // Events that go to other apps only: while a tool's keys are held the overlay
+        // takes the wheel itself, and the drawings stay.
+        scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .swipe, .magnify, .smartMagnify]) { [weak canvas] event in
+            let moved = event.type != .scrollWheel || event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0
+            guard moved else { return }
+            MainActor.assumeIsolated { canvas?.clearQuickly() }
+        }
+        // Another app, another Space or a display change: what was marked is gone. Zoom
+        // stays when another app comes forward (a click while zoomed can do that) and goes
+        // back to normal on another Space or a display change.
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            let resetsZoom = name == NSWorkspace.activeSpaceDidChangeNotification
+            let token = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak canvas, weak self] _ in
+                MainActor.assumeIsolated {
+                    canvas?.clearQuickly()
+                    if resetsZoom { self?.zoom?.reset() }
+                }
+            }
+            clearObservers.append((workspace, token))
+        }
+        let token = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak canvas, weak self] _ in
+            MainActor.assumeIsolated {
+                canvas?.clearQuickly()
+                self?.zoom?.reset()
+            }
+        }
+        clearObservers.append((NotificationCenter.default, token))
+    }
+
+    private func updateUndoHotkey(hasStrokes: Bool) {
+        if hasStrokes {
+            guard undoHotkey.current == nil else { return }
+            do { try undoHotkey.register(undoCombo) } catch { log.error("Undo shortcut not available: \(error.localizedDescription, privacy: .public)") }
+        } else if undoHotkey.current != nil {
+            undoHotkey.unregister()
+        }
+    }
+
+    private func pollPen() {
+        guard let canvas else { return }
+        if canvas.isDrawing {
+            // The button came up somewhere the overlay didn't hear (Mission Control, a
+            // notification): finish, or the overlay would keep the mouse.
+            guard NSEvent.pressedMouseButtons == 0 else { return }
+            canvas.finishWithoutEvent()
+        }
+        let held = Self.modifiers(of: CGEventSource.flagsState(.combinedSessionState))
+        let tool = penTools.tool(forHeld: held)
+        if tool != penTool {
+            penTool = tool
+            window?.ignoresMouseEvents = tool == nil
+            canvas.setTool(tool)
+            zoom?.setPanning(tool == .zoom)
+        }
+        if penLaser {
+            let global = NSEvent.mouseLocation
+            canvas.laserTick(at: tool == .pen ? CGPoint(x: global.x - screenOrigin.x, y: global.y - screenOrigin.y) : nil)
+        }
+    }
+
+    /// Modifiers alone that lead to a drawing tool are not shown as keys, so the video
+    /// doesn't read "⌘" while a rectangle is drawn. Shortcuts with a key (⌘C) still show.
+    private func hidesForDrawing(_ modifiers: UInt32) -> Bool {
+        guard canvas != nil, modifiers != 0 else { return false }
+        return DrawTool.allCases.contains { penTools[$0].enabled && modifiers & ~penTools[$0].modifiers == 0 }
+    }
+
     /// The system turns a tap off when it is slow or on user input; turn it back on.
     fileprivate func reenableKeyTap() {
         if let keyTap { CGEvent.tapEnable(tap: keyTap, enable: true) }
@@ -145,6 +282,10 @@ final class MouseIndicatorOverlay {
     fileprivate func keyPressed(keyCode: UInt32, flags: CGEventFlags, characters: String?) {
         held.press(keyCode)
         heldChanged()
+        // Undo of a drawing is part of drawing: not shown.
+        if undoHotkey.current != nil, keyCode == undoCombo.keyCode, Self.modifiers(of: flags) == undoCombo.modifiers & KeyCombo.Modifier.all {
+            return
+        }
         indicator?.showKey(KeystrokeFormatter.token(keyCode: keyCode, modifiers: Self.modifiers(of: flags), characters: characters))
     }
 
@@ -184,6 +325,10 @@ final class MouseIndicatorOverlay {
         let now = Self.modifiers(of: flags)
         let pressed = held.setModifiers(now)
         heldChanged()
+        if hidesForDrawing(now) {
+            indicator?.modifiersChanged(to: 0, pressed: false)
+            return
+        }
         indicator?.modifiersChanged(to: now, pressed: pressed)
     }
 
@@ -207,6 +352,18 @@ final class MouseIndicatorOverlay {
         keyTap = nil
         keyTapSource = nil
         held.clear()
+        penPoll?.invalidate()
+        penPoll = nil
+        penTool = nil
+        zoom?.stop()
+        zoom = nil
+        canvas?.clearNow()
+        canvas = nil
+        undoHotkey.unregister()
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        scrollMonitor = nil
+        for (center, token) in clearObservers { center.removeObserver(token) }
+        clearObservers.removeAll()
         heldCheck?.invalidate()
         heldCheck = nil
         if let window {
@@ -1076,5 +1233,566 @@ private final class IndicatorView: NSView {
         CATransaction.setCompletionBlock { ring.removeFromSuperlayer() }
         ring.add(group, forKey: "ripple")
         CATransaction.commit()
+    }
+}
+
+/// What is drawn while a tool's keys are held (`DrawTool`). Lines get a white halo and a
+/// soft shadow so they read on light and dark screens; the highlighter is a see-through
+/// marker; spotlights darken everything outside their boxes (as many as drawn). Shapes
+/// bounce a little when let go, a drag too short to mean anything is dropped, and arrows
+/// close to level, upright or diagonal snap to it. Drawings stay while keys are held,
+/// wipe away oldest first `clearDelay` seconds after release, go at once on scrolling or
+/// switching apps (`clearQuickly`), and the undo shortcut removes them newest first.
+/// With the pen's keys held and no button down, a laser dot trails the pointer.
+@MainActor
+private final class PenCanvasView: NSView {
+    var colors: [DrawTool: NSColor] = [:]
+    var lineWidth: CGFloat = 5
+    var clearDelay: TimeInterval = 3
+    var numbering = false
+    var backingScale: CGFloat = 2
+
+    var onStrokeEnded: (() -> Void)?
+    /// With the zoom keys held: the wheel, a pinch or a click (`ScreenZoom`).
+    var onZoom: ((ZoomInput) -> Void)?
+    /// The number of drawings on screen, after each change.
+    var onStrokesChanged: ((Int) -> Void)?
+
+    /// One drawing's layers, bottom to top.
+    private final class Drawing {
+        let tool: DrawTool
+        let group = CALayer()
+        let tint = CAShapeLayer()
+        let halo = CAShapeLayer()
+        let haloHead = CAShapeLayer()
+        let line = CAShapeLayer()
+        let head = CAShapeLayer()
+        var badge: CALayer?
+        /// A spotlight's box.
+        var spot: CGPath?
+        init(tool: DrawTool) { self.tool = tool }
+    }
+
+    private var current: Drawing?
+    private var points: [CGPoint] = []
+    private var start: CGPoint = .zero
+    private var lastPoint: CGPoint = .zero
+    private var drawings: [Drawing] = []
+    private var clearTimer: Timer?
+    private var tool: DrawTool?
+
+    private let laserTrail = CAShapeLayer()
+    private let laserDot = CAShapeLayer()
+    private var laserPoints: [(point: CGPoint, time: CFTimeInterval)] = []
+    private static let laserLife: CFTimeInterval = 0.45
+
+    var isDrawing: Bool { current != nil }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func color(_ tool: DrawTool) -> NSColor { colors[tool] ?? .systemRed }
+
+    func setTool(_ tool: DrawTool?) {
+        self.tool = tool
+        if tool != nil {
+            clearTimer?.invalidate()
+            clearTimer = nil
+            restoreOpacity()
+        } else {
+            scheduleClear()
+        }
+    }
+
+    // ⌃ turns a click into a right click, so every button draws.
+    override func mouseDown(with event: NSEvent) { press(event) }
+    override func mouseDragged(with event: NSEvent) { extendStroke(to: point(event)) }
+    override func mouseUp(with event: NSEvent) { finishStroke(at: point(event)) }
+    override func rightMouseDown(with event: NSEvent) { press(event) }
+    override func rightMouseDragged(with event: NSEvent) { extendStroke(to: point(event)) }
+    override func rightMouseUp(with event: NSEvent) { finishStroke(at: point(event)) }
+    override func otherMouseDown(with event: NSEvent) { press(event) }
+    override func otherMouseDragged(with event: NSEvent) { extendStroke(to: point(event)) }
+    override func otherMouseUp(with event: NSEvent) { finishStroke(at: point(event)) }
+    // Swallowed while drawing, like clicks; with the zoom keys it zooms.
+    override func scrollWheel(with event: NSEvent) {
+        guard tool == .zoom else { return }
+        // Up zooms in, whichever way the user's scrolling runs.
+        let delta = event.scrollingDeltaY * (event.isDirectionInvertedFromDevice ? -1 : 1)
+        guard delta != 0 else { return }
+        onZoom?(.scroll(delta, precise: event.hasPreciseScrollingDeltas))
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard tool == .zoom else { return }
+        onZoom?(.pinch(event.magnification))
+    }
+
+    private func press(_ event: NSEvent) {
+        if tool == .zoom {
+            onZoom?(.reset)
+            return
+        }
+        beginStroke(at: point(event))
+    }
+
+    private func point(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
+
+    // MARK: Styles
+
+    private func width(for tool: DrawTool) -> CGFloat {
+        switch tool {
+        case .underline: return lineWidth * 1.3
+        case .highlighter: return max(16, lineWidth * 3.6)
+        case .spotlight: return 2
+        default: return lineWidth
+        }
+    }
+
+    private func haloWidth(for tool: DrawTool) -> CGFloat {
+        let w = width(for: tool)
+        return w + max(3, w * 0.7)
+    }
+
+    /// Plain lines get the halo; the marker and the spotlight are see-through and get none.
+    private func hasHalo(_ tool: DrawTool) -> Bool { tool != .highlighter && tool != .spotlight }
+
+    private func makeDrawing(_ tool: DrawTool) -> Drawing {
+        let d = Drawing(tool: tool)
+        let c = color(tool)
+        d.group.frame = bounds
+        if hasHalo(tool) {
+            d.group.shadowColor = NSColor.black.cgColor
+            d.group.shadowOpacity = 0.35
+            d.group.shadowRadius = 3
+            d.group.shadowOffset = CGSize(width: 0, height: -1)
+        }
+        for shape in [d.tint, d.halo, d.haloHead, d.line, d.head] {
+            shape.frame = bounds
+            shape.lineCap = .round
+            shape.lineJoin = .round
+            shape.fillColor = nil
+            d.group.addSublayer(shape)
+        }
+        let w = width(for: tool)
+        d.line.lineWidth = w
+        switch tool {
+        case .highlighter:
+            d.line.strokeColor = c.withAlphaComponent(0.4).cgColor
+            d.line.lineCap = .butt
+        case .spotlight:
+            d.tint.fillColor = NSColor.black.withAlphaComponent(0.5).cgColor
+            d.tint.fillRule = .evenOdd
+            d.line.strokeColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        default:
+            d.tint.fillColor = c.withAlphaComponent(0.12).cgColor
+            d.halo.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+            d.halo.lineWidth = haloWidth(for: tool)
+            d.haloHead.fillColor = NSColor.white.withAlphaComponent(0.95).cgColor
+            d.haloHead.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+            d.haloHead.lineWidth = haloWidth(for: tool) - w
+            d.line.strokeColor = c.cgColor
+            d.head.fillColor = c.cgColor
+        }
+        return d
+    }
+
+    // MARK: Drawing
+
+    private func beginStroke(at p: CGPoint) {
+        guard let tool, tool.draws, let layer else { return }
+        finishStroke(at: lastPoint, notify: false)
+        clearLaser()
+        start = p
+        lastPoint = p
+        points = [p]
+        let d = makeDrawing(tool)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.addSublayer(d.group)
+        CATransaction.commit()
+        current = d
+        drawings.append(d)
+        update(to: p)
+        onStrokesChanged?(drawings.count)
+    }
+
+    private func extendStroke(to p: CGPoint) {
+        guard current != nil else { return }
+        lastPoint = p
+        update(to: p)
+    }
+
+    private static func box(_ a: CGPoint, _ b: CGPoint) -> CGRect {
+        CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+    }
+
+    private func update(to p: CGPoint) {
+        guard let d = current else { return }
+        var line: CGPath
+        var head: CGPath?
+        var tint: CGPath?
+        switch d.tool {
+        case .pen:
+            if let last = points.last, hypot(p.x - last.x, p.y - last.y) >= 1.5 { points.append(p) }
+            line = Self.smoothPath(points)
+        case .underline, .highlighter:
+            let path = CGMutablePath()
+            path.move(to: start)
+            path.addLine(to: CGPoint(x: p.x, y: start.y))
+            line = path
+        case .rectangle:
+            let rect = Self.box(start, p)
+            let corner = min(10, rect.width / 2, rect.height / 2)
+            line = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+            tint = line
+        case .ellipse:
+            line = CGPath(ellipseIn: Self.box(start, p), transform: nil)
+            tint = line
+        case .arrow:
+            (line, head) = Self.arrow(from: start, to: PenGeometry.snappedArrowEnd(from: start, to: p), width: width(for: .arrow))
+        case .spotlight:
+            let rect = Self.box(start, p)
+            let corner = min(12, rect.width / 2, rect.height / 2)
+            line = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+            d.spot = line
+        case .zoom:
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        d.line.path = line
+        d.halo.path = hasHalo(d.tool) ? line : nil
+        d.head.path = head
+        d.haloHead.path = head
+        d.tint.path = tint
+        CATransaction.commit()
+        if d.tool == .spotlight { refreshSpotlightDim() }
+    }
+
+    /// Spotlights add up: one shade over the screen with a
+    /// hole for every box, carried by the newest spotlight, so overlapping boxes stay
+    /// clear and the shade is no darker for having several.
+    private func refreshSpotlightDim() {
+        let spots = drawings.filter { $0.tool == .spotlight && $0.spot != nil }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for d in spots { d.tint.path = nil }
+        if let carrier = spots.last {
+            var holes = spots[0].spot!
+            for d in spots.dropFirst() { holes = holes.union(d.spot!) }
+            carrier.tint.path = CGPath(rect: bounds, transform: nil).subtracting(holes)
+        }
+        CATransaction.commit()
+    }
+
+    /// Curves through the midpoints of the points, so a shaky hand still draws smoothly.
+    private static func smoothPath(_ points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        guard points.count > 2 else {
+            path.addLine(to: points.last ?? first)
+            return path
+        }
+        for i in 1..<(points.count - 1) {
+            let mid = CGPoint(x: (points[i].x + points[i + 1].x) / 2, y: (points[i].y + points[i + 1].y) / 2)
+            path.addQuadCurve(to: mid, control: points[i])
+        }
+        path.addLine(to: points[points.count - 1])
+        return path
+    }
+
+    /// A shaft ending inside a solid head whose tip is at `b`; the head grows with the
+    /// width and never takes more than half the arrow.
+    private static func arrow(from a: CGPoint, to b: CGPoint, width: CGFloat) -> (CGPath, CGPath?) {
+        let shaft = CGMutablePath()
+        shaft.move(to: a)
+        let dx = b.x - a.x, dy = b.y - a.y
+        let length = hypot(dx, dy)
+        guard length > 4 else {
+            shaft.addLine(to: b)
+            return (shaft, nil)
+        }
+        let ux = dx / length, uy = dy / length
+        let headLength = min(max(24, width * 5), length * 0.5)
+        let halfBase = headLength * 0.6
+        let base = CGPoint(x: b.x - ux * headLength, y: b.y - uy * headLength)
+        // The shaft stops inside the head so its round end doesn't poke past the tip.
+        shaft.addLine(to: CGPoint(x: b.x - ux * headLength * 0.6, y: b.y - uy * headLength * 0.6))
+        let head = CGMutablePath()
+        head.move(to: b)
+        head.addLine(to: CGPoint(x: base.x - uy * halfBase, y: base.y + ux * halfBase))
+        // A slight notch at the back makes the head read as an arrow, not a triangle.
+        head.addLine(to: CGPoint(x: b.x - ux * headLength * 0.78, y: b.y - uy * headLength * 0.78))
+        head.addLine(to: CGPoint(x: base.x + uy * halfBase, y: base.y - ux * halfBase))
+        head.closeSubpath()
+        return (shaft, head)
+    }
+
+    private func finishStroke(at p: CGPoint, notify: Bool = true) {
+        guard let d = current else { return }
+        update(to: p)
+        current = nil
+        let size = d.tool == .pen ? PenGeometry.extent(points) : hypot(p.x - start.x, p.y - start.y)
+        points = []
+        if size < PenGeometry.minimumDrag {
+            // A click, or a slip: nothing worth keeping.
+            remove(d, animated: false)
+        } else {
+            if numbering, d.tool != .spotlight { addBadge(to: d) }
+            if d.tool != .spotlight { pop(d) }
+        }
+        guard notify else { return }
+        onStrokeEnded?()
+        // The keys may be up already: start the clock now.
+        if tool == nil { scheduleClear() }
+    }
+
+    /// The button came up where the overlay couldn't hear it.
+    func finishWithoutEvent() {
+        finishStroke(at: lastPoint)
+    }
+
+    /// ①②③: the number of numbered drawings on screen, at the drawing's start.
+    private func addBadge(to d: Drawing) {
+        let n = drawings.filter { $0.badge != nil }.count + 1
+        let anchor: CGPoint
+        switch d.tool {
+        case .rectangle, .ellipse:
+            let r = d.line.path?.boundingBoxOfPath ?? .zero
+            anchor = CGPoint(x: r.minX, y: r.maxY)
+        default:
+            anchor = start
+        }
+        let size: CGFloat = 26
+        let center = CGPoint(x: min(max(anchor.x - 14, size), bounds.width - size), y: min(max(anchor.y + 14, size), bounds.height - size))
+        let badge = CALayer()
+        badge.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+        badge.position = center
+        badge.cornerRadius = size / 2
+        badge.backgroundColor = color(d.tool).withAlphaComponent(1).cgColor
+        badge.borderColor = NSColor.white.cgColor
+        badge.borderWidth = 2.5
+        let text = CATextLayer()
+        let font = NSFont.systemFont(ofSize: 14, weight: .heavy)
+        text.font = font
+        text.fontSize = font.pointSize
+        text.string = "\(n)"
+        text.alignmentMode = .center
+        text.foregroundColor = (d.tool == .highlighter ? NSColor.black : NSColor.white).cgColor
+        text.contentsScale = backingScale
+        let h = ceil(font.ascender - font.descender)
+        text.frame = CGRect(x: 0, y: (size - h) / 2, width: size, height: h)
+        badge.addSublayer(text)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        d.group.addSublayer(badge)
+        CATransaction.commit()
+        d.badge = badge
+        let spring = CASpringAnimation(keyPath: "transform.scale")
+        spring.fromValue = 0.3
+        spring.toValue = 1
+        spring.damping = 11
+        spring.stiffness = 260
+        spring.duration = spring.settlingDuration
+        badge.add(spring, forKey: "in")
+    }
+
+    /// A small bounce when a shape is let go.
+    private func pop(_ d: Drawing) {
+        guard d.tool != .pen, let box = d.line.path?.boundingBoxOfPath, !box.isNull else { return }
+        let center = CGPoint(x: box.midX, y: box.midY)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        d.group.anchorPoint = CGPoint(x: center.x / max(bounds.width, 1), y: center.y / max(bounds.height, 1))
+        d.group.frame = bounds
+        CATransaction.commit()
+        let spring = CASpringAnimation(keyPath: "transform.scale")
+        spring.fromValue = 1.06
+        spring.toValue = 1
+        spring.damping = 12
+        spring.stiffness = 300
+        spring.duration = spring.settlingDuration
+        d.group.add(spring, forKey: "pop")
+    }
+
+    // MARK: Laser
+
+    /// Called 60 times a second; `point` while the pen's keys are held with no button.
+    func laserTick(at point: CGPoint?) {
+        guard let layer, !isDrawing else { return }
+        let now = CACurrentMediaTime()
+        if let point {
+            if laserTrail.superlayer == nil { setUpLaser(in: layer) }
+            if let last = laserPoints.last?.point, hypot(point.x - last.x, point.y - last.y) < 0.5 {
+                laserPoints[laserPoints.count - 1].time = now
+            } else {
+                laserPoints.append((point, now))
+            }
+        }
+        laserPoints.removeAll { now - $0.time > Self.laserLife }
+        guard laserTrail.superlayer != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        laserTrail.path = laserPoints.count > 1 ? Self.smoothPath(laserPoints.map(\.point)) : nil
+        if let point {
+            let r = max(5, lineWidth * 1.1)
+            laserDot.path = CGPath(ellipseIn: CGRect(x: point.x - r, y: point.y - r, width: r * 2, height: r * 2), transform: nil)
+            laserDot.opacity = 1
+        } else {
+            laserDot.opacity = 0
+        }
+        CATransaction.commit()
+    }
+
+    private func setUpLaser(in layer: CALayer) {
+        let c = color(.pen)
+        for l in [laserTrail, laserDot] {
+            l.frame = bounds
+            l.shadowColor = c.cgColor
+            l.shadowOpacity = 0.9
+            l.shadowRadius = 8
+            l.shadowOffset = .zero
+            l.zPosition = 10
+        }
+        laserTrail.fillColor = nil
+        laserTrail.strokeColor = c.withAlphaComponent(0.55).cgColor
+        laserTrail.lineWidth = max(3, lineWidth * 0.8)
+        laserTrail.lineCap = .round
+        laserTrail.lineJoin = .round
+        laserDot.fillColor = c.cgColor
+        laserDot.strokeColor = NSColor.white.cgColor
+        laserDot.lineWidth = 2
+        layer.addSublayer(laserTrail)
+        layer.addSublayer(laserDot)
+    }
+
+    private func clearLaser() {
+        laserPoints.removeAll()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        laserTrail.path = nil
+        laserDot.opacity = 0
+        CATransaction.commit()
+    }
+
+    // MARK: Clearing
+
+    private func scheduleClear() {
+        clearTimer?.invalidate()
+        guard !drawings.isEmpty else { return }
+        clearTimer = Timer.scheduledTimer(withTimeInterval: clearDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.wipeAll() }
+        }
+    }
+
+    private func restoreOpacity() {
+        for d in drawings {
+            d.group.removeAnimation(forKey: "opacity")
+            d.group.opacity = 1
+        }
+    }
+
+    private func remove(_ d: Drawing, animated: Bool) {
+        drawings.removeAll { $0 === d }
+        if current === d { current = nil }
+        if d.tool == .spotlight {
+            // The others' shade takes over at once, so it never shows twice as dark.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            d.tint.path = nil
+            CATransaction.commit()
+            refreshSpotlightDim()
+        }
+        if animated {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.15)
+            CATransaction.setCompletionBlock { d.group.removeFromSuperlayer() }
+            d.group.opacity = 0
+            CATransaction.commit()
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            d.group.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+        if drawings.isEmpty { clearTimer?.invalidate(); clearTimer = nil }
+        onStrokesChanged?(drawings.count)
+    }
+
+    /// Removes the newest drawing (undo shortcut), one per press, with a quick fade.
+    func undoLast() {
+        guard let last = drawings.last else { return }
+        remove(last, animated: true)
+    }
+
+    /// After the delay: each line wipes away along its path, oldest first, so the eye ends
+    /// on the last thing marked.
+    private func wipeAll() {
+        clearTimer = nil
+        let fading = drawings
+        drawings.removeAll()
+        onStrokesChanged?(0)
+        let step = min(0.08, 0.5 / Double(max(fading.count, 1)))
+        let now = CACurrentMediaTime()
+        for (i, d) in fading.enumerated() {
+            let begin = now + Double(i) * step
+            if d.tool != .spotlight {
+                for l in [d.line, d.halo] {
+                    let wipe = CABasicAnimation(keyPath: "strokeStart")
+                    wipe.fromValue = 0
+                    wipe.toValue = 1
+                    wipe.beginTime = begin
+                    wipe.duration = 0.35
+                    wipe.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    wipe.fillMode = .forwards
+                    wipe.isRemovedOnCompletion = false
+                    l.add(wipe, forKey: "wipe")
+                }
+            }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.beginTime = begin + 0.12
+            fade.duration = 0.3
+            fade.fillMode = .both
+            fade.isRemovedOnCompletion = false
+            d.group.add(fade, forKey: "wipeFade")
+            let removeAfter = (begin + 0.45) - now
+            DispatchQueue.main.asyncAfter(deadline: .now() + removeAfter) { d.group.removeFromSuperlayer() }
+        }
+    }
+
+    /// Scrolling, another app or Space: what was marked has moved, so everything goes now.
+    func clearQuickly() {
+        guard !drawings.isEmpty, !isDrawing else { return }
+        clearTimer?.invalidate()
+        clearTimer = nil
+        let fading = drawings
+        drawings.removeAll()
+        onStrokesChanged?(0)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.15)
+        CATransaction.setCompletionBlock { for d in fading { d.group.removeFromSuperlayer() } }
+        for d in fading { d.group.opacity = 0 }
+        CATransaction.commit()
+    }
+
+    func clearNow() {
+        clearTimer?.invalidate()
+        clearTimer = nil
+        for d in drawings { d.group.removeFromSuperlayer() }
+        drawings.removeAll()
+        current = nil
+        points = []
+        clearLaser()
+        onStrokesChanged?(0)
     }
 }

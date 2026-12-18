@@ -118,6 +118,7 @@ private struct HotkeySettings: View {
                 ShortcutRow(model: model, action: .openFolder)
                 ShortcutRow(model: model, action: .copyLast)
             }
+            PenSettingsSection(model: model)
             Section {
                 Text(L(ko: "어느 앱을 사용하는 중에도 동작하며, 손쉬운 사용이나 입력 모니터링 권한은 필요하지 않습니다. 녹화 단축키는 같은 키로 녹화를 시작하고 종료합니다. 녹화 폴더 열기는 가장 최근 영상을 선택한 채 Finder를 열고, 마지막 영상 복사는 그 영상을 클립보드에 다시 복사합니다. 단축키는 ⌘ 또는 ⌃를 포함해야 하고(F1–F20은 단독 사용 가능), 서로 겹칠 수 없습니다. 변경 중 Esc를 누르면 취소됩니다.",
                        en: "They work while you use any app, without Accessibility or Input Monitoring permission. The recording shortcut starts and stops recording with the same keys. Open recordings folder opens Finder with the newest recording selected, and Copy last video copies it to the clipboard again. A shortcut must include ⌘ or ⌃ (F1–F20 work alone), and no two can be the same. Press Esc while changing to cancel.",
@@ -130,6 +131,304 @@ private struct HotkeySettings: View {
         }
         .formStyle(.grouped)
         .onDisappear { if model.isCapturingHotkey { model.cancelHotkeyCapture() } }
+    }
+}
+
+/// Draw on screen while recording: on/off, each tool's keys and colour, the undo
+/// shortcut, the laser and numbers, width, and when drawings go away.
+private struct PenSettingsSection: View {
+    @ObservedObject var model: SettingsModel
+    @State private var conflict: String?
+    @State private var capturingUndo = false
+    @State private var undoError: String?
+    @State private var undoMonitor: Any?
+    @State private var capturingTool: DrawTool?
+    @State private var toolMonitor: Any?
+    @State private var toolError: String?
+    /// While capturing: every key held so far, and what is held right now.
+    @State private var capturePeak: UInt32 = 0
+    @State private var captureLive: UInt32 = 0
+
+    private var s: AppSettings { model.settings }
+
+    private func conflictText(_ tool: DrawTool, _ other: DrawTool, _ keys: String) -> String {
+        L(ko: "\(keys)는 이미 ‘\(other.title)’에 쓰고 있어서 ‘\(tool.title)’에 쓸 수 없습니다.",
+          en: "\(keys) is already used for ‘\(other.title)’, so it can't be used for ‘\(tool.title)’.",
+          ja: "\(keys)はすでに「\(other.title)」に使われているため、「\(tool.title)」には使えません。",
+          zh: "\(keys) 已用于“\(other.title)”，不能用于“\(tool.title)”。")
+    }
+
+    private func enabledBinding(_ tool: DrawTool) -> Binding<Bool> {
+        Binding(
+            get: { model.settings.drawTools[tool].enabled },
+            set: { on in
+                let keys = model.settings.drawTools
+                if on, let other = keys.conflict(with: keys[tool].modifiers, except: tool) {
+                    conflict = conflictText(tool, other, PenSettings.symbols(keys[tool].modifiers))
+                    return
+                }
+                conflict = nil
+                model.update { $0.drawTools[tool].enabled = on }
+            }
+        )
+    }
+
+    /// The tool's keys, or while capturing the keys held now (a prompt when none).
+    private func toolKeyText(_ tool: DrawTool) -> String {
+        guard capturingTool == tool else { return PenSettings.symbols(s.drawTools[tool].modifiers) }
+        let shown = captureLive != 0 ? captureLive : capturePeak
+        return shown != 0 ? PenSettings.symbols(shown)
+            : L(ko: "키를 눌렀다 떼세요…", en: "Press and release…", ja: "キーを押して離す…", zh: "按下后松开…")
+    }
+
+    // MARK: Tool key capture
+    // Change… then press the keys and let go: the most keys held at once become the
+    // tool's keys. Only ⌃⌥⇧⌘ count, since a held letter would type into the app below.
+
+    private static func modifiers(of flags: NSEvent.ModifierFlags) -> UInt32 {
+        var modifiers: UInt32 = 0
+        if flags.contains(.command) { modifiers |= KeyCombo.Modifier.command }
+        if flags.contains(.shift) { modifiers |= KeyCombo.Modifier.shift }
+        if flags.contains(.option) { modifiers |= KeyCombo.Modifier.option }
+        if flags.contains(.control) { modifiers |= KeyCombo.Modifier.control }
+        return modifiers
+    }
+
+    private func beginToolCapture(_ tool: DrawTool) {
+        endUndoCapture()
+        endToolCapture()
+        conflict = nil
+        toolError = nil
+        capturePeak = 0
+        captureLive = 0
+        capturingTool = tool
+        toolMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+            let type = event.type
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            MainActor.assumeIsolated { capturedTool(type: type, keyCode: keyCode, flags: flags) }
+            return nil
+        }
+    }
+
+    private func endToolCapture() {
+        if let toolMonitor { NSEvent.removeMonitor(toolMonitor) }
+        toolMonitor = nil
+        capturingTool = nil
+        capturePeak = 0
+        captureLive = 0
+    }
+
+    private func capturedTool(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags) {
+        guard let tool = capturingTool else { return }
+        let held = Self.modifiers(of: flags)
+        if type == .keyDown {
+            if keyCode == UInt16(KeyCombo.Key.escape), held == 0 {
+                toolError = nil
+                endToolCapture()
+            } else {
+                toolError = L(ko: "그리기 키는 ⌃ ⌥ ⇧ ⌘ 조합만 쓸 수 있어요. 글자 키는 누르고 있으면 아래 앱에 입력되기 때문이에요.",
+                              en: "Drawing keys can only be ⌃ ⌥ ⇧ ⌘. A held letter key would type into the app below.",
+                              ja: "描画キーは ⌃ ⌥ ⇧ ⌘ の組み合わせだけ使えます。文字キーは押している間、下のアプリに入力されてしまうためです。",
+                              zh: "绘制按键只能是 ⌃ ⌥ ⇧ ⌘ 的组合。按住字母键会输入到下方的应用中。")
+            }
+            return
+        }
+        captureLive = held
+        capturePeak |= held
+        guard held == 0, capturePeak != 0 else { return }
+        // All keys let go: take what was held.
+        let mods = capturePeak
+        capturePeak = 0
+        let keys = model.settings.drawTools
+        if keys[tool].enabled, let other = keys.conflict(with: mods, except: tool) {
+            conflict = conflictText(tool, other, PenSettings.symbols(mods))
+            return // keep listening for another try
+        }
+        conflict = nil
+        toolError = nil
+        endToolCapture()
+        model.update { $0.drawTools[tool].modifiers = mods }
+    }
+
+    private func colorBinding(_ tool: DrawTool) -> Binding<Color> {
+        Binding(
+            get: {
+                let c = model.settings.drawTools.color(of: tool)
+                return Color(red: c.red, green: c.green, blue: c.blue)
+            },
+            set: { color in
+                guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return }
+                let hex = RGBColor(red: Double(ns.redComponent), green: Double(ns.greenComponent), blue: Double(ns.blueComponent)).hex
+                guard hex != model.settings.drawTools[tool].color else { return }
+                model.update { $0.drawTools[tool].color = hex }
+            }
+        )
+    }
+
+    private var lineWidth: Binding<Double> {
+        Binding(
+            get: { Double(model.settings.penLineWidth) },
+            set: { value in
+                let width = Int(value.rounded())
+                guard width != model.settings.penLineWidth else { return }
+                model.update { $0.penLineWidth = width }
+            }
+        )
+    }
+
+    private var isDefault: Bool {
+        s.drawTools == .defaults && s.penUndoHotkey == PenSettings.defaultUndo && s.penLaser && !s.penNumbering
+            && s.penLineWidth == PenSettings.defaultLineWidth && s.penClearDelay == PenSettings.defaultClearDelay
+    }
+
+    private var singleKeyTools: [DrawTool] {
+        DrawTool.allCases.filter { s.drawTools[$0].enabled && s.drawTools[$0].modifiers.nonzeroBitCount == 1 }
+    }
+
+    // MARK: Undo shortcut capture
+
+    private func beginUndoCapture() {
+        endToolCapture()
+        undoError = nil
+        capturingUndo = true
+        undoMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            MainActor.assumeIsolated { capturedUndo(keyCode: keyCode, flags: flags) }
+            return nil
+        }
+    }
+
+    private func endUndoCapture() {
+        if let undoMonitor { NSEvent.removeMonitor(undoMonitor) }
+        undoMonitor = nil
+        capturingUndo = false
+    }
+
+    private func capturedUndo(keyCode: UInt16, flags: NSEvent.ModifierFlags) {
+        if keyCode == UInt16(KeyCombo.Key.escape), flags.intersection([.command, .control, .option, .shift]).isEmpty {
+            endUndoCapture()
+            return
+        }
+        let combo = KeyCombo(keyCode: UInt32(keyCode), modifiers: Self.modifiers(of: flags))
+        if let problem = combo.validate() {
+            undoError = problem.userMessage
+            return // keep capturing
+        }
+        if let other = ShortcutAction.allCases.first(where: { model.settings.combo(for: $0).normalized == combo.normalized }) {
+            undoError = other.takenMessage
+            return
+        }
+        undoError = nil
+        endUndoCapture()
+        model.update { $0.penUndoHotkey = combo }
+    }
+
+    var body: some View {
+        Section(L(ko: "화면에 그리기 (녹화 중)", en: "Draw on screen (while recording)", ja: "画面に描く（録画中）", zh: "在屏幕上绘制（录制时）")) {
+            Toggle(L(ko: "키를 누른 채 드래그해서 그리기", en: "Hold keys and drag to draw", ja: "キーを押したままドラッグして描く", zh: "按住按键拖动来绘制"), isOn: model.binding(\.penEnabled))
+            if s.penEnabled {
+                ForEach(DrawTool.allCases, id: \.self) { tool in
+                    HStack {
+                        Toggle(tool.title, isOn: enabledBinding(tool))
+                        Spacer()
+                        if tool.usesColor {
+                            ColorPicker("", selection: colorBinding(tool), supportsOpacity: false)
+                                .labelsHidden()
+                                .help(L(ko: "\(tool.title) 색", en: "\(tool.title) colour", ja: "\(tool.title)の色", zh: "\(tool.title)颜色"))
+                        }
+                        HStack {
+                            Text(toolKeyText(tool))
+                                .font(.system(.body, design: .monospaced))
+                                .frame(minWidth: 64)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(capturingTool == tool ? 0.3 : 0.15)))
+                            if capturingTool == tool {
+                                Button(L(ko: "취소", en: "Cancel", ja: "キャンセル", zh: "取消")) { toolError = nil; conflict = nil; endToolCapture() }
+                            } else {
+                                Button(L(ko: "변경…", en: "Change…", ja: "変更…", zh: "更改…")) { beginToolCapture(tool) }
+                            }
+                        }
+                        .disabled(!s.drawTools[tool].enabled)
+                    }
+                }
+                if let conflict {
+                    Label(conflict, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let toolError {
+                    Label(toolError, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                LabeledContent(L(ko: "마지막 그림 지우기", en: "Undo last drawing", ja: "最後の描画を取り消す", zh: "撤销上一个绘制")) {
+                    HStack {
+                        Text(capturingUndo ? L(ko: "새 단축키를 누르세요…", en: "Press the new shortcut…", ja: "新しいショートカットを押してください…", zh: "请按下新快捷键…") : s.penUndoHotkey.displayString)
+                            .font(.system(.body, design: .monospaced))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.15)))
+                        if capturingUndo {
+                            Button(L(ko: "취소", en: "Cancel", ja: "キャンセル", zh: "取消")) { endUndoCapture() }
+                        } else {
+                            Button(L(ko: "변경…", en: "Change…", ja: "変更…", zh: "更改…")) { beginUndoCapture() }
+                        }
+                    }
+                }
+                if let undoError {
+                    Label(undoError, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle(L(ko: "레이저 포인터: 자유 펜 키를 누른 채 클릭 없이 움직이기", en: "Laser pointer: hold the pen's keys and move without clicking", ja: "レーザーポインター: フリーペンのキーを押したままクリックせずに動かす", zh: "激光笔：按住自由画笔的按键，不点按直接移动"), isOn: model.binding(\.penLaser))
+                Toggle(L(ko: "그린 순서대로 ①②③ 번호 붙이기", en: "Number drawings ①②③ in order", ja: "描いた順に①②③と番号を付ける", zh: "按绘制顺序标注 ①②③"), isOn: model.binding(\.penNumbering))
+                LabeledContent(L(ko: "굵기", en: "Width", ja: "太さ", zh: "粗细")) {
+                    HStack {
+                        Slider(value: lineWidth, in: Double(PenSettings.lineWidths.lowerBound)...Double(PenSettings.lineWidths.upperBound), step: 1)
+                        Text("\(s.penLineWidth) pt")
+                            .monospacedDigit()
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+                Picker(L(ko: "지우기", en: "Clear", ja: "消去", zh: "清除"), selection: model.binding(\.penClearDelay)) {
+                    ForEach(PenSettings.clearDelayChoices, id: \.self) { Text(PenSettings.clearDelayTitle($0)).tag($0) }
+                }
+                Text(L(ko: "녹화 중에 도구의 키를 누른 채 드래그하면 그 도구로 그려집니다. 밑줄·형광펜은 누른 높이에서 가로로 곧게, 사각형·동그라미는 누른 곳부터 놓은 곳까지, 화살표는 놓은 쪽에 머리가 붙고 가로·세로·대각선 근처면 반듯하게 맞춰집니다. 스포트라이트는 그린 칸 바깥을 어둡게 하고, 여러 칸을 함께 그릴 수 있습니다. 키를 누르고 있는 동안 아래 앱은 클릭·드래그되지 않고(폴더가 움직이지 않음), 그리는 키는 키 입력 표시에 나오지 않습니다. 짧은 클릭은 그림으로 남지 않습니다. 정확히 그 키 조합일 때만 동작합니다. 그린 것은 지우기 시간이 지나면 오래된 것부터 사라지고, 스크롤하거나 다른 앱·데스크톱으로 넘어가면 바로 사라집니다. 그린 것이 남아 있는 동안 지우기 단축키는 다른 앱에 가지 않습니다. 화면 확대 키(기본 ⌃⌥)를 누른 채 휠을 위로 굴리거나 트랙패드를 벌리면 포인터를 중심으로 화면 전체가 부드럽게 커지고, 아래로 굴리면 작아지며, 클릭하면 원래 크기로 돌아옵니다. 키를 떼면 확대된 화면이 그 자리에 멈춰 그 위에 그릴 수 있고, 키를 누른 채 마우스를 움직일 때만 화면이 따라 움직입니다. 확대된 화면은 영상에도 그대로 찍힙니다. 확대된 동안 그냥 클릭하면 아래 앱에 가지 않고 원래 크기로 돌아갑니다. 권한은 더 필요하지 않습니다.",
+                       en: "While recording, hold a tool's keys and drag to draw with it. Underline and highlighter run level from where you press, rectangle and ellipse span from the press to the release, and an arrow points where you release, snapping to level, upright or diagonal when close. Spotlight darkens everything outside its box, and several boxes can be drawn together. While the keys are held the app underneath is not clicked or dragged (folders don't move), and the drawing keys are left out of the key display. A short click leaves nothing. Only the exact keys count. Drawings go oldest first after the clear delay, and at once when you scroll or switch to another app or desktop. While drawings are on screen the undo shortcut doesn't reach other apps. Hold the zoom keys (⌃⌥ by default) and roll the wheel up or spread two fingers to zoom the whole screen in smoothly around the pointer, roll down to zoom out, and click to go back to normal size. Let go of the keys and the zoomed view stays still so you can draw on it; it moves only while you hold the keys and move the mouse. The video zooms with the screen. While zoomed, a plain click doesn't reach the app underneath: it goes back to normal size. No extra permission is needed.",
+                       ja: "録画中にツールのキーを押したままドラッグすると、そのツールで描けます。下線と蛍光ペンは押した高さで水平に、四角形と楕円は押した位置から離した位置まで、矢印は離した側に先端が付き、水平・垂直・斜めに近いとまっすぐ揃います。スポットライトは囲んだ外側を暗くし、複数の枠を同時に描けます。キーを押している間、下のアプリはクリック・ドラッグされず（フォルダは動きません）、描画用のキーはキー入力表示に出ません。短いクリックは描画に残りません。キーの組み合わせが完全に一致したときだけ動作します。描いたものは消去時間が過ぎると古い順に消え、スクロールしたり別のアプリやデスクトップに移ったりするとすぐ消えます。描いたものが残っている間、取り消しのショートカットは他のアプリに送られません。画面拡大のキー（デフォルトは⌃⌥）を押したままホイールを上に回すかトラックパッドを広げると、ポインタを中心に画面全体がなめらかに拡大し、下に回すと縮小、クリックすると元の大きさに戻ります。キーを離すと拡大した画面はその場で止まり、その上に描けます。キーを押したままマウスを動かしたときだけ画面が動きます。拡大した画面はそのまま録画されます。拡大中に普通にクリックすると、下のアプリには届かず元の大きさに戻ります。追加の許可は不要です。",
+                       zh: "录制时按住某工具的按键并拖动，即用该工具绘制。下划线和荧光笔从按下的高度水平延伸，矩形和椭圆从按下处到松开处，箭头的头部在松开的一端，接近水平、垂直或对角线时会自动对齐。聚光灯会让框外区域变暗，可以同时画多个框。按住按键期间，下方的应用不会被点击或拖动（文件夹不会移动），绘制用的按键也不会出现在按键显示中。短暂点按不会留下绘制。仅在按键组合完全一致时生效。绘制内容会在清除时间后从最早的开始消失，滚动或切换到其他应用、桌面时立即消失。绘制内容仍在屏幕上时，撤销快捷键不会传给其他应用。按住屏幕放大的按键（默认 ⌃⌥）向上滚动滚轮或在触控板上张开双指，整个屏幕会以指针为中心平滑放大，向下滚动则缩小，点按即恢复原始大小。松开按键后放大的画面会停在原处，可以在上面绘制；只有按住按键移动鼠标时画面才会移动。放大的画面会照样录进视频。放大时直接点按不会传到下面的应用，而是恢复原始大小。无需额外权限。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !singleKeyTools.isEmpty {
+                    let names = singleKeyTools.map { "\($0.title)(\(PenSettings.symbols(s.drawTools[$0].modifiers)))" }.joined(separator: ", ")
+                    Label(L(ko: "\(names)은 키가 하나라서, 녹화 중에는 그 키를 누른 채 하는 평소 클릭(⇧-클릭, ⌘-클릭 등)도 그리기로 바뀝니다. 필요하면 키를 더하거나 끄세요.",
+                            en: "\(names) use a single key, so while recording ordinary clicks with that key held (⇧-click, ⌘-click…) draw too. Add a key or turn the tool off if that gets in the way.",
+                            ja: "\(names)はキーが1つなので、録画中はそのキーを押したままの普段のクリック（⇧クリック、⌘クリックなど）も描画になります。必要ならキーを追加するかオフにしてください。",
+                            zh: "\(names) 只用一个按键，录制时按住该键的普通点按（⇧-点按、⌘-点按等）也会变成绘制。如有影响，请添加按键或关闭该工具。"),
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button(L(ko: "기본값으로 되돌리기", en: "Reset to defaults", ja: "デフォルトに戻す", zh: "恢复默认")) {
+                    conflict = nil
+                    undoError = nil
+                    model.update {
+                        $0.drawTools = .defaults
+                        $0.penUndoHotkey = PenSettings.defaultUndo
+                        $0.penLaser = true
+                        $0.penNumbering = false
+                        $0.penLineWidth = PenSettings.defaultLineWidth
+                        $0.penClearDelay = PenSettings.defaultClearDelay
+                    }
+                }
+                .disabled(isDefault)
+            }
+        }
+        .onDisappear { endUndoCapture(); endToolCapture() }
     }
 }
 
