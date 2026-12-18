@@ -257,4 +257,57 @@ final class ZoomCameraTests: XCTestCase {
         XCTAssertTrue(c.zoom(scroll: 1, precise: true))
         XCTAssertEqual(c.targetLevel, ZoomCamera.minimumZoom, accuracy: 1e-9)
     }
+
+    /// How far a path strays from the straight line between its ends, as a share of the
+    /// line's length.
+    private func bend(_ path: [CGPoint]) -> Double {
+        guard let a = path.first, let b = path.last else { return 0 }
+        let dx = Double(b.x - a.x), dy = Double(b.y - a.y), length = hypot(dx, dy)
+        guard length > 2 else { return 0 }
+        return path.map { abs(Double($0.x - a.x) * dy - Double($0.y - a.y) * dx) / length }.max()! / length
+    }
+
+    private func onDisplay(_ c: ZoomCamera, _ p: CGPoint) -> CGPoint {
+        CGPoint(x: c.offset.x + c.level * p.x, y: c.offset.y + c.level * p.y)
+    }
+
+    func testZoomingOutNearAnEdgeMovesInStraightLines() {
+        let probes = [CGPoint(x: 300, y: 300), CGPoint(x: 756, y: 491), CGPoint(x: 1200, y: 700), CGPoint(x: 400, y: 800)]
+        for (zoomAt, outAt, byWheel) in [(CGPoint(x: 150, y: 491), CGPoint(x: 150, y: 491), false),
+                                         (CGPoint(x: 200, y: 800), CGPoint(x: 1300, y: 150), false),
+                                         (CGPoint(x: 150, y: 600), CGPoint(x: 150, y: 600), true),
+                                         (CGPoint(x: 100, y: 900), CGPoint(x: 100, y: 900), true)] {
+            var c = ZoomCamera(size: size)
+            c.zoom(by: 3)
+            run(&c, seconds: 2, pointer: zoomAt)
+            var paths = probes.map { [onDisplay(c, $0)] }
+            func frames(_ n: Int) {
+                for _ in 0..<n {
+                    c.step(dt: 1 / 60, pointer: outAt)
+                    assertOnScreen(c)
+                    for i in probes.indices { paths[i].append(onDisplay(c, probes[i])) }
+                }
+            }
+            if byWheel {
+                // Notches that each wait until the last has settled.
+                while c.zoom(scroll: -1, precise: false) { frames(60) }
+            } else {
+                c.zoomToNormal()
+            }
+            frames(90)
+            XCTAssertEqual(c.level, 1)
+            for (i, path) in paths.enumerated() {
+                XCTAssertLessThan(bend(path), 0.002, "point \(probes[i]) zooming out at \(outAt)")
+            }
+        }
+    }
+
+    func testZoomingInStillKeepsThePointUnderThePointer() {
+        // Near an edge too: the view at the target fits, so the pointer is the anchor.
+        var c = ZoomCamera(size: size)
+        let pointer = CGPoint(x: 30, y: 950)
+        XCTAssertEqual(c.anchor(pointer: pointer), pointer)
+        c.zoom(by: 2)
+        XCTAssertEqual(c.anchor(pointer: pointer), pointer)
+    }
 }

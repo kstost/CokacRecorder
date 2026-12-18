@@ -8,7 +8,12 @@ import Foundation
 /// so 1×→2× takes as long as 2×→4× and every step of the wheel feels the same. Each step
 /// is solved exactly, so the path is the same at 60 Hz and at 120 Hz (ProMotion).
 ///
-/// - Zooming keeps the point under the pointer where it is.
+/// - Zooming keeps the point under the pointer where it is, as long as the view it is
+///   going to stays on the screen. When it wouldn't (zooming out near an edge, or back
+///   to 1× with the pointer anywhere but the middle), the point kept still is instead
+///   the one that takes the view straight from where it is to where it will be: what is
+///   on screen moves in straight lines, the reverse of zooming in, instead of bending
+///   as the edges push it back.
 /// - Panning moves a target the view glides after, and the target stops at the screen's
 ///   edges (as they will be once the zoom settles), so the view eases into an edge
 ///   instead of hitting it, and a push to the edge during a zoom still reaches it.
@@ -140,9 +145,10 @@ public struct ZoomCamera: Equatable, Sendable {
         guard dt > 0 else { return }
         let dt = min(dt, Self.longestStep)
 
-        // Level: the point under the pointer stays put, and the pan target moves with it
-        // so the zoom doesn't read as a pan.
+        // Level: one display point stays put (`anchor`), and the pan target moves with
+        // the view so the zoom doesn't read as a pan.
         let before = level
+        let still = anchor(pointer: pointer)
         if landing == nil, logTarget == 0, logLevel > 0, logLevel <= log(Self.landingFrom), logVelocity <= 0 {
             // Short enough not to overshoot: the cubic stays on its way while its start
             // speed is at most three times the average.
@@ -176,13 +182,16 @@ public struct ZoomCamera: Equatable, Sendable {
         let after = level
         if after != before {
             let k = 1 / before - 1 / after
-            let shift = CGPoint(x: (pointer.x - size.width / 2) * k, y: (pointer.y - size.height / 2) * k)
+            let shift = CGPoint(x: (still.x - size.width / 2) * k, y: (still.y - size.height / 2) * k)
             center.x += shift.x
             center.y += shift.y
             centerTarget.x += shift.x
             centerTarget.y += shift.y
         }
-        centerTarget = clamped(centerTarget, level: targetLevel)
+        // On the screen as it is now or as it will be, whichever lets it go further: a push
+        // to the edge during a zoom in still reaches the edge, and a zoom out isn't pulled
+        // in before it gets there.
+        centerTarget = clamped(centerTarget, level: max(after, targetLevel))
 
         // Position: glide after the target.
         var x = Double(center.x), vx = Double(centerVelocity.x)
@@ -204,6 +213,25 @@ public struct ZoomCamera: Equatable, Sendable {
             center = centerTarget
             centerVelocity = .zero
         }
+    }
+
+    /// The display point to keep still while the level goes on toward its target: the
+    /// pointer, unless the view that would leave at the target runs off the screen. Then
+    /// the point that maps the view as it is onto the view it will be (that one, kept on
+    /// the screen): a zoom about it takes every point on screen in a straight line, and
+    /// every view on the way stays on the screen, since its edges move straight too.
+    func anchor(pointer: CGPoint) -> CGPoint {
+        let l = level, lt = targetLevel
+        guard abs(lt - l) > 1e-9 else { return pointer }
+        let mid = CGPoint(x: size.width / 2, y: size.height / 2)
+        // The view at the target with the screen point under the pointer kept there.
+        let under = CGPoint(x: center.x + (pointer.x - mid.x) / l, y: center.y + (pointer.y - mid.y) / l)
+        let wanted = CGPoint(x: under.x - (pointer.x - mid.x) / lt, y: under.y - (pointer.y - mid.y) / lt)
+        let end = clamped(wanted, level: lt)
+        guard end != wanted else { return pointer }
+        // The screen point at the same display place in both views, and where it shows.
+        let fixed = CGPoint(x: (lt * end.x - l * center.x) / (lt - l), y: (lt * end.y - l * center.y) / (lt - l))
+        return CGPoint(x: l * (fixed.x - center.x) + mid.x, y: l * (fixed.y - center.y) + mid.y)
     }
 
     /// The middle of a view at `level` that stays on the screen.
