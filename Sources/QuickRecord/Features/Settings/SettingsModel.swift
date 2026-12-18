@@ -251,18 +251,26 @@ final class SettingsModel: ObservableObject {
             hotkeyErrors[action] = problem.userMessage
             return  // keep capturing
         }
-        if let other = settings.action(using: combo, except: action) {
-            hotkeyErrors[action] = other.takenMessage
+        if let taken = takenMessage(for: combo, except: action) {
+            hotkeyErrors[action] = taken
             return  // keep capturing
         }
         endCapture()
         setHotkey(combo, for: action)
     }
 
+    /// Why `combo` can't be `action`'s shortcut: another shortcut of the app, or the
+    /// drawing undo (Settings › Draw on screen), already uses it.
+    private func takenMessage(for combo: KeyCombo, except action: ShortcutAction) -> String? {
+        if let other = settings.action(using: combo, except: action) { return other.takenMessage }
+        if settings.penUndoUses(combo) { return PenSettings.undoTakenMessage }
+        return nil
+    }
+
     /// Makes `combo` the shortcut for `action`. A turned-off one is only stored.
     func setHotkey(_ combo: KeyCombo, for action: ShortcutAction) {
-        if let other = settings.action(using: combo, except: action) {
-            hotkeyErrors[action] = other.takenMessage
+        if let taken = takenMessage(for: combo, except: action) {
+            hotkeyErrors[action] = taken
             return
         }
         guard settings.isEnabled(action), let service = service(for: action) else {

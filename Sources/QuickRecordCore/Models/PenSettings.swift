@@ -235,3 +235,38 @@ public enum PenGeometry {
         return Double(max(maxX - minX, maxY - minY))
     }
 }
+
+extension AppSettings {
+    /// Whether this differs from `other` only in drawing settings a running overlay can
+    /// take as they come (keys, colours, width, clear delay, numbering, laser, undo), so
+    /// a change made during a recording needn't restart the overlay and wipe what is on
+    /// screen. Turning drawing or zoom on or off still needs a restart.
+    public func differsOnlyInLiveDrawing(from other: AppSettings) -> Bool {
+        guard penEnabled == other.penEnabled,
+              drawTools[.zoom].enabled == other.drawTools[.zoom].enabled else { return false }
+        var same = self
+        same.drawTools = other.drawTools
+        same.penUndoHotkey = other.penUndoHotkey
+        same.penLaser = other.penLaser
+        same.penNumbering = other.penNumbering
+        same.penLineWidth = other.penLineWidth
+        same.penClearDelay = other.penClearDelay
+        return same == other
+    }
+
+    /// Drawing is on and its undo shortcut is `combo`: the app's other shortcuts can't
+    /// take it, or the undo couldn't be registered while drawings are on screen.
+    public func penUndoUses(_ combo: KeyCombo) -> Bool {
+        penEnabled && penUndoHotkey.normalized == combo.normalized
+    }
+}
+
+extension PenSettings {
+    /// Shown when a shortcut of the app would take the drawing undo's combination.
+    public static var undoTakenMessage: String {
+        L(ko: "그리기의 ‘마지막 그림 지우기’에 이미 쓰는 단축키입니다.",
+          en: "‘Undo last drawing’ already uses this shortcut.",
+          ja: "描画の「最後の描画を取り消す」がすでに使っているショートカットです。",
+          zh: "绘制的“撤销上一个绘制”已在使用此快捷键。")
+    }
+}

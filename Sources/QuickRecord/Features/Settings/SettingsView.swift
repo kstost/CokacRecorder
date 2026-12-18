@@ -282,6 +282,14 @@ private struct PenSettingsSection: View {
             && s.penLineWidth == PenSettings.defaultLineWidth && s.penClearDelay == PenSettings.defaultClearDelay
     }
 
+    /// Every enabled tool's keys, "⌃⌥⌘ · ⇧⌘ · …": the combinations drawing takes from
+    /// clicks in other apps while recording.
+    private var takenKeys: String {
+        DrawTool.allCases.filter { s.drawTools[$0].enabled }
+            .map { PenSettings.symbols(s.drawTools[$0].modifiers) }
+            .joined(separator: " · ")
+    }
+
     private var singleKeyTools: [DrawTool] {
         DrawTool.allCases.filter { s.drawTools[$0].enabled && s.drawTools[$0].modifiers.nonzeroBitCount == 1 }
     }
@@ -403,6 +411,16 @@ private struct PenSettingsSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if !takenKeys.isEmpty {
+                    Label(L(ko: "녹화 중에는 \(takenKeys)를 누른 채 하는 클릭·드래그가 아래 앱에 가지 않고 그리기(또는 확대)로 바뀝니다. 브라우저에서 ⇧⌘-클릭으로 링크를 새 탭에 열거나 Finder에서 ⌥⌘-드래그로 별칭을 만드는 것처럼 평소 쓰는 조합이 있다면 그 도구의 키를 바꾸거나 끄세요.",
+                            en: "While recording, clicks and drags with \(takenKeys) held don't reach the app underneath: they draw (or zoom). If you use one of these for something else, such as ⇧⌘-click to open a link in a new tab or ⌥⌘-drag to make an alias in Finder, change that tool's keys or turn it off.",
+                            ja: "録画中は \(takenKeys) を押したままのクリック・ドラッグが下のアプリに届かず、描画（または拡大）になります。ブラウザで⇧⌘クリックでリンクを新しいタブで開く、Finderで⌥⌘ドラッグでエイリアスを作るなど、普段使う組み合わせがあれば、そのツールのキーを変えるかオフにしてください。",
+                            zh: "录制时按住 \(takenKeys) 进行的点按和拖动不会传给下方的应用，而是变成绘制（或放大）。如果你平时会用这些组合（例如在浏览器中 ⇧⌘-点按在新标签页打开链接，或在访达中 ⌥⌘-拖动制作替身），请更改该工具的按键或将其关闭。"),
+                          systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !singleKeyTools.isEmpty {
                     let names = singleKeyTools.map { "\($0.title)(\(PenSettings.symbols(s.drawTools[$0].modifiers)))" }.joined(separator: ", ")
                     Label(L(ko: "\(names)은 키가 하나라서, 녹화 중에는 그 키를 누른 채 하는 평소 클릭(⇧-클릭, ⌘-클릭 등)도 그리기로 바뀝니다. 필요하면 키를 더하거나 끄세요.",

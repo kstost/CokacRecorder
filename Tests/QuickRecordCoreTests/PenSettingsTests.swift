@@ -163,4 +163,36 @@ final class PenSettingsTests: XCTestCase {
         XCTAssertTrue(clean[.pen].enabled)
         XCTAssertFalse(clean[.zoom].enabled)
     }
+
+    func testDrawingChangesApplyLiveButOnOffDoesNot() {
+        var a = AppSettings()
+        a.penEnabled = true
+        var b = a
+        b.drawTools[.pen].color = "#00FF00"
+        b.drawTools[.arrow].modifiers = ctrl | shift
+        b.penLineWidth = 9
+        b.penClearDelay = 10
+        b.penNumbering = true
+        b.penLaser = false
+        b.penUndoHotkey = KeyCombo(keyCode: KeyCombo.Key.z, modifiers: cmd | shift)
+        XCTAssertTrue(b.differsOnlyInLiveDrawing(from: a))
+        XCTAssertTrue(a.differsOnlyInLiveDrawing(from: a))
+        var off = a
+        off.penEnabled = false
+        XCTAssertFalse(off.differsOnlyInLiveDrawing(from: a))
+        var noZoom = a
+        noZoom.drawTools[.zoom].enabled = false
+        XCTAssertFalse(noZoom.differsOnlyInLiveDrawing(from: a))
+        var other = a
+        other.showsKeystrokes.toggle()
+        XCTAssertFalse(other.differsOnlyInLiveDrawing(from: a))
+    }
+
+    func testUndoShortcutTakenOnlyWhileDrawingIsOn() {
+        var s = AppSettings()
+        XCTAssertFalse(s.penUndoUses(PenSettings.defaultUndo))
+        s.penEnabled = true
+        XCTAssertTrue(s.penUndoUses(PenSettings.defaultUndo))
+        XCTAssertFalse(s.penUndoUses(KeyCombo(keyCode: KeyCombo.Key.z, modifiers: cmd | shift)))
+    }
 }
