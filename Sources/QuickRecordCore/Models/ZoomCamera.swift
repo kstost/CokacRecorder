@@ -22,6 +22,10 @@ import Foundation
 /// Coordinates are the display's own points, origin at the bottom left (AppKit).
 public struct ZoomCamera: Equatable, Sendable {
     public static let maxLevel = 5.0
+    /// The least zoom besides 1×. A view just above 1× is resampled all over and looks
+    /// soft for nothing, and a trackpad's small steps can leave the target there (1.006×,
+    /// say): zooming out below this goes to 1×, zooming in from 1× goes at least here.
+    public static let minimumZoom = 1.05
     /// Spring rates (1/s): about 0.4 s to settle a zoom, 0.3 s a pan.
     public static let zoomRate = 11.0
     public static let panRate = 14.0
@@ -94,7 +98,10 @@ public struct ZoomCamera: Equatable, Sendable {
     @discardableResult
     public mutating func zoom(by factor: Double) -> Bool {
         guard factor > 0, factor.isFinite else { return false }
-        let next = min(max(logTarget + log(factor), 0), log(Self.maxLevel))
+        var next = min(max(logTarget + log(factor), 0), log(Self.maxLevel))
+        if next > 0, next < log(Self.minimumZoom) {
+            next = factor < 1 ? 0 : log(Self.minimumZoom)
+        }
         guard abs(next - logTarget) > 1e-6 else { return false }
         logTarget = next
         if next != 0 { landing = nil } // zooming again: the spring goes on from here

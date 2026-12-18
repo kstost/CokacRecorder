@@ -212,14 +212,16 @@ final class ZoomCameraTests: XCTestCase {
         XCTAssertLessThan(speeds[speeds.count - 2], speeds.max()! / 10, "slows right down into 1×")
     }
 
-    func testLandingFromRestJustAboveOne() {
+    func testLandingFromTheLeastZoom() {
         var c = ZoomCamera(size: size)
-        c.zoom(by: 1.03)
+        c.zoom(by: 1.01) // goes to the least zoom
         run(&c, seconds: 2)
+        XCTAssertEqual(c.level, ZoomCamera.minimumZoom, accuracy: 1e-4)
         c.zoomToNormal()
-        let levels = run(&c, seconds: ZoomCamera.landingTime + 0.05)
+        let levels = run(&c, seconds: 0.4)
         XCTAssertLessThan(levels[1] - 1, levels[0] - 1, "on the way")
-        XCTAssertLessThan(1.03 - levels[0], levels[0] - levels[1], "starts gently")
+        XCTAssertLessThan(ZoomCamera.minimumZoom - levels[0], levels[0] - levels[1], "starts gently")
+        XCTAssertTrue(zip(levels, levels.dropFirst()).allSatisfy { $0 >= $1 - 1e-12 })
         XCTAssertEqual(c.level, 1)
         XCTAssertTrue(c.isAtRest)
     }
@@ -237,5 +239,22 @@ final class ZoomCameraTests: XCTestCase {
         let jumps = zip(speeds, speeds.dropFirst()).map { abs($1 - $0) }
         XCTAssertLessThan(jumps.max()!, 0.02)
         XCTAssertEqual(c.level, 2, accuracy: 1e-3)
+    }
+
+    func testTrackpadStepsNeverLeaveTheViewJustAboveOne() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 2)
+        run(&c, seconds: 1)
+        // Many small steps out, like a trackpad, stopping wherever they stop.
+        for _ in 0..<57 { c.zoom(scroll: -1, precise: true); c.step(dt: 1 / 60, pointer: middle) }
+        XCTAssertTrue(c.targetLevel == 1 || c.targetLevel >= ZoomCamera.minimumZoom, "target \(c.targetLevel)")
+        for _ in 0..<10 { c.zoom(scroll: -1, precise: true) }
+        XCTAssertEqual(c.targetLevel, 1)
+        run(&c, seconds: 1)
+        XCTAssertEqual(c.level, 1)
+        XCTAssertTrue(c.isAtRest)
+        // A small first step in goes to the least zoom, not to 1.01×.
+        XCTAssertTrue(c.zoom(scroll: 1, precise: true))
+        XCTAssertEqual(c.targetLevel, ZoomCamera.minimumZoom, accuracy: 1e-9)
     }
 }

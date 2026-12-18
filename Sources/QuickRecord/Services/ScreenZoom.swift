@@ -262,11 +262,19 @@ final class ScreenZoom {
         if let clock {
             clock.isRunning = true
         } else {
-            clock = ScreenFrameClock(screen: screen) { [weak self] dt in self?.frame(dt) }
+            // As fast as the screen goes (120 Hz on ProMotion), and evenly: the whole
+            // screen moves.
+            clock = ScreenFrameClock(screen: screen, preferredRate: 120) { [weak self] dt in self?.frame(dt) }
         }
     }
 
     private func frame(_ dt: CFTimeInterval) {
+        if dt > 0.045 {
+            // A frame came late: the motion stood still on screen that long. To tell a
+            // busy main thread from a busy system: `log stream --predicate
+            // 'subsystem == "com.cokac.CokacRecorder" AND category == "ScreenZoom"'`.
+            log.notice("Zoom frame late: \(Int(dt * 1000), privacy: .public) ms since the last (level \(String(format: "%.2f", self.camera.level), privacy: .public))")
+        }
         let mouse = localMouse()
         if window != nil, !hasPicture {
             // Waiting for the first picture: hold still.

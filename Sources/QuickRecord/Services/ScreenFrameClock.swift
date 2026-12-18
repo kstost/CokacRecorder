@@ -8,6 +8,10 @@ import QuartzCore
 ///
 /// The callback gets the seconds from the last frame to this one, as the screen shows
 /// them. Pause it when nothing moves; it starts again without counting the pause.
+///
+/// `preferredRate` is asked of the system: without it a ProMotion display may step down
+/// and run the link unevenly (the zoom was seen updating at about 48 Hz with every
+/// fourth or fifth frame repeated).
 @MainActor
 final class ScreenFrameClock {
     private let onFrame: @MainActor (CFTimeInterval) -> Void
@@ -15,10 +19,11 @@ final class ScreenFrameClock {
     private var link: CADisplayLink?
     private var last: CFTimeInterval?
 
-    init(screen: NSScreen, onFrame: @escaping @MainActor (CFTimeInterval) -> Void) {
+    init(screen: NSScreen, preferredRate: Float = 60, onFrame: @escaping @MainActor (CFTimeInterval) -> Void) {
         self.onFrame = onFrame
         target.clock = self
         let link = screen.displayLink(target: target, selector: #selector(FrameTarget.frame(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, preferredRate), maximum: max(120, preferredRate), preferred: preferredRate)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
