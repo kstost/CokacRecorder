@@ -360,4 +360,24 @@ final class ZoomCameraTests: XCTestCase {
         XCTAssertTrue(c.isAtRest)
         assertOnScreen(c)
     }
+
+    func testRecenteringAgainMidGlideTurnsWithoutAStop() {
+        var c = ZoomCamera(size: size)
+        c.zoom(by: 3)
+        run(&c, seconds: 1.5)
+        c.recenter(on: CGPoint(x: 1300, y: 850)) // up and right
+        var centers: [CGPoint] = [c.center]
+        for _ in 0..<15 { c.step(dt: 1 / 60, pointer: middle); centers.append(c.center) }
+        c.recenter(on: CGPoint(x: 150, y: 120)) // now down and left
+        for _ in 0..<90 { c.step(dt: 1 / 60, pointer: middle); centers.append(c.center) }
+        let v = zip(centers, centers.dropFirst()).map { CGPoint(x: $1.x - $0.x, y: $1.y - $0.y) }
+        // Never stops dead at the turn: the speed carries on and bends round.
+        XCTAssertGreaterThan(hypot(v[15].x, v[15].y), hypot(v[14].x, v[14].y) * 0.8)
+        // No sudden change of velocity anywhere, the turn included.
+        let kicks = zip(v, v.dropFirst()).map { hypot($1.x - $0.x, $1.y - $0.y) }
+        let fastest = v.map { hypot($0.x, $0.y) }.max()!
+        XCTAssertLessThan(kicks.max()!, fastest * 0.25)
+        XCTAssertTrue(c.isAtRest)
+        assertOnScreen(c)
+    }
 }

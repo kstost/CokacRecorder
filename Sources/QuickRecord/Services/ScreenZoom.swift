@@ -29,8 +29,9 @@ enum ZoomInput {
 /// and the zoom starts only once the first picture is up, so it never jumps. Zoomed,
 /// letting go of the zoom keys and pressing them again recenters: what the pointer is
 /// on glides to the middle of the display (as near as the edges allow) and the pointer
-/// rides along on it; a move of the mouse ends the ride and pans from there. While
-/// zoomed the window takes clicks:
+/// is carried along with it, while the mouse still moves it freely on top; pressing
+/// them again during the glide turns it, without a stop, toward what the pointer is on
+/// then. While zoomed the window takes clicks:
 /// what is under a click on screen is not what the picture shows there, so a click goes
 /// back to normal size instead of reaching the app (the window covers the menu bar too,
 /// and this keeps it from ever being stuck behind the picture). The window is recorded
@@ -56,19 +57,20 @@ final class ScreenZoom {
     private var hasPicture = false
     /// The zoom keys are held: moving the pointer moves the view.
     private var panning = false
-    private var lastMouse: CGPoint?
+    /// Where the pointer was at the end of the last frame, after any move of ours: the
+    /// difference to where it is now is the user's own move.
+    private var pointer: CGPoint?
     private var movedThisPan = false
     private var panSince: CFTimeInterval = 0
     /// The zoom keys went down again while zoomed: recenter once they have settled,
-    /// unless the wheel or the mouse moves first (a zoom or a pan was meant), from where
-    /// the pointer was when they went down.
+    /// unless the wheel turns or the user moves the mouse first (a zoom or a pan was
+    /// meant): how far they moved it since the keys went down.
     private var recenterPending = false
-    private var pressedAt: CGPoint?
-    /// While recentering, the screen point the pointer rides along on, and where the
-    /// pointer was put on the last frames (the system may report the one before), so a
-    /// move of the user's own tells and ends the ride.
+    private var movedSincePress: CGFloat = 0
+    /// While recentering, the screen point going to the middle and where it showed last
+    /// frame: the pointer is carried by as much as it moves.
     private var riding: CGPoint?
-    private var putAt: [CGPoint] = []
+    private var ridingShown: CGPoint = .zero
     /// ⌃⌥ is also the way to ⌃⌥⌘ (the pen): the keys must stay alone this long before
     /// the pointer moves the view or a click resets, so passing through them does nothing.
     private static let settle: CFTimeInterval = 0.2
@@ -110,10 +112,11 @@ final class ScreenZoom {
         guard on != panning else { return }
         panning = on
         panSince = CACurrentMediaTime()
-        lastMouse = on ? localMouse() : nil
+        // Fresh: the clock may have been paused, and a stale place would read as a move.
+        pointer = localMouse()
         movedThisPan = false
         recenterPending = on && camera.isZoomed
-        pressedAt = lastMouse
+        movedSincePress = 0
         // Zoomed and still: the clock is paused; the pointer may move the view now.
         if on, camera.isZoomed { run() }
     }
@@ -294,53 +297,58 @@ final class ScreenZoom {
             log.notice("Zoom frame late: \(Int(dt * 1000), privacy: .public) ms since the last (level \(String(format: "%.2f", self.camera.level), privacy: .public))")
         }
         let mouse = localMouse()
-        if riding != nil, !putAt.contains(where: { hypot($0.x - mouse.x, $0.y - mouse.y) < 2 }) {
-            // The user moved the pointer: the ride ends, and with the keys held the view
-            // pans from here.
-            endRide()
-            lastMouse = panning ? mouse : nil
-        }
+        // The user's own move since the last frame (ours are in `pointer` already).
+        let moved = pointer.map { CGPoint(x: mouse.x - $0.x, y: mouse.y - $0.y) } ?? .zero
+        pointer = mouse
         if window != nil, !hasPicture {
             // Waiting for the first picture: hold still.
-            lastMouse = panning ? mouse : nil
             return
         }
-        // Keys held and the pointer moved: the view glides the way the pointer goes.
         let settled = CACurrentMediaTime() - panSince >= Self.settle
-        if recenterPending, let at = pressedAt, hypot(mouse.x - at.x, mouse.y - at.y) > 3 {
-            recenterPending = false // panning, not recentering
+        if recenterPending {
+            movedSincePress += hypot(moved.x, moved.y)
+            if movedSincePress > 3 { recenterPending = false } // panning, not recentering
         }
         if recenterPending, panning, settled {
-            // Pressed again and held alone (not on the way to the pen's keys): recenter.
+            // Pressed again and held alone (not on the way to the pen's keys): recenter on
+            // what the pointer is on. During a glide this turns it: the spring keeps its
+            // speed and bends toward the new target, without a stop.
             recenterPending = false
-            if camera.isZoomed, riding == nil {
+            if camera.isZoomed {
                 let thing = camera.recenter(on: mouse)
-                if !camera.isAtRest {
+                if camera.isAtRest {
+                    riding = nil
+                } else {
                     onChange?()
                     riding = thing
-                    putAt = [mouse]
+                    ridingShown = camera.displayPoint(ofScreen: thing)
                 }
             }
         }
-        if riding == nil, panning, settled, camera.isZoomed, let last = lastMouse, last != mouse {
+        // Keys held and the pointer moved: the view glides the way the pointer goes. Not
+        // during a recentering glide: the mouse moves the pointer freely then.
+        if riding == nil, panning, settled, camera.isZoomed, moved != .zero {
             if !movedThisPan {
                 movedThisPan = true
                 onChange?()
             }
-            camera.pan(pointerMoved: CGPoint(x: mouse.x - last.x, y: mouse.y - last.y))
+            camera.pan(pointerMoved: moved)
         }
-        lastMouse = panning ? mouse : nil
         camera.step(dt: dt, pointer: mouse)
         if let thing = riding {
-            // The pointer stays on what it pointed at, all the way to the middle.
-            let f = screen.frame
+            // Carry the pointer by as much as what it was on moved, on top of the user's
+            // own moves: it goes with the glide and still follows the mouse.
             let shown = camera.displayPoint(ofScreen: thing)
-            let to = CGPoint(x: min(max(shown.x, 0), f.width - 1), y: min(max(shown.y, 0), f.height - 1))
-            putPointer(at: to)
-            putAt.append(to)
-            if putAt.count > 3 { putAt.removeFirst() }
-            lastMouse = panning ? to : nil
-            if camera.isAtRest { endRide() }
+            let carry = CGPoint(x: shown.x - ridingShown.x, y: shown.y - ridingShown.y)
+            ridingShown = shown
+            if carry != .zero {
+                let f = screen.frame
+                let to = CGPoint(x: min(max(mouse.x + carry.x, 0), f.width - 1),
+                                 y: min(max(mouse.y + carry.y, 0), f.height - 1))
+                putPointer(at: to)
+                pointer = to
+            }
+            if camera.isAtRest { riding = nil }
         }
         apply()
         guard camera.isAtRest else { return }
@@ -355,10 +363,9 @@ final class ScreenZoom {
         }
     }
 
-    /// The pointer in the display's own coordinates, kept on the display.
+    /// The recentering glide no longer carries the pointer.
     private func endRide() {
         riding = nil
-        putAt = []
     }
 
     /// Moves the pointer to display point `d` (no permission needed for this).
@@ -371,8 +378,15 @@ final class ScreenZoom {
         CGAssociateMouseAndMouseCursorPosition(1)
     }
 
+    /// The pointer in the display's own coordinates, kept on the display. Read from
+    /// Quartz, which has our own moves of it at once.
     private func localMouse() -> CGPoint {
-        let m = NSEvent.mouseLocation
+        let m: CGPoint
+        if let q = CGEvent(source: nil)?.location {
+            m = CGPoint(x: q.x, y: CGDisplayBounds(CGMainDisplayID()).height - q.y)
+        } else {
+            m = NSEvent.mouseLocation
+        }
         let f = screen.frame
         return CGPoint(x: min(max(m.x - f.minX, 0), f.width), y: min(max(m.y - f.minY, 0), f.height))
     }

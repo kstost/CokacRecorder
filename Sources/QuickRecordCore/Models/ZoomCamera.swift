@@ -18,7 +18,10 @@ import Foundation
 ///   edges (as they will be once the zoom settles), so the view eases into an edge
 ///   instead of hitting it, and a push to the edge during a zoom still reaches it.
 /// - Recentering (`recenter(on:)`) glides what is at a display point to the middle
-///   (as near as the edges allow) on a slower, softer spring than a pan.
+///   (as near as the edges allow) on two springs in a row: the target eases toward the
+///   goal and the view eases after the target. Speed and acceleration both change
+///   smoothly, so recentering again mid-glide bends the motion round to the new goal
+///   instead of kicking it the other way.
 /// - The view never shows past the screen's edges (no black band).
 /// - Going back to 1× ends in a set time, exactly at 1×. A spring only creeps up on its
 ///   target, and a picture scaled by 1.002 is resampled all over: the whole screen would
@@ -36,8 +39,9 @@ public struct ZoomCamera: Equatable, Sendable {
     /// Spring rates (1/s): about 0.4 s to settle a zoom, 0.3 s a pan.
     public static let zoomRate = 11.0
     public static let panRate = 14.0
-    /// Recentering covers more ground in one go: slower and softer, about 0.6 s.
-    public static let recenterRate = 8.0
+    /// Recentering covers more ground in one go: both springs at this rate settle in
+    /// about 0.7 s, starting and ending softly.
+    public static let recenterRate = 13.0
     /// A wheel notch zooms by this much; a trackpad's small steps add up smoothly.
     public static let wheelStep = 1.25
     /// Longest frame taken whole: after a stall the motion goes on instead of jumping.
@@ -73,6 +77,10 @@ public struct ZoomCamera: Equatable, Sendable {
     /// The spring the view glides on now: a pan's, or a recentering's until it settles
     /// or the pointer pans.
     private var glideRate = ZoomCamera.panRate
+    /// While recentering, where the view is going in the end; the target eases there at
+    /// this speed (the first of the two springs).
+    public private(set) var goal: CGPoint?
+    private var targetVelocity = CGPoint.zero
 
     public init(size: CGSize) {
         self.size = size
@@ -89,6 +97,7 @@ public struct ZoomCamera: Equatable, Sendable {
     /// Nothing moving.
     public var isAtRest: Bool {
         logLevel == logTarget && logVelocity == 0 && landing == nil && center == centerTarget && centerVelocity == .zero
+            && goal == nil && targetVelocity == .zero
     }
 
     /// Where the picture of the screen goes: screen point p shows at offset + level·p.
@@ -145,6 +154,8 @@ public struct ZoomCamera: Equatable, Sendable {
     /// far as a view that follows the pointer would (more when zoomed in further).
     public mutating func pan(pointerMoved delta: CGPoint) {
         glideRate = Self.panRate
+        goal = nil
+        targetVelocity = .zero
         let l = level
         let gain = (l - 1) / l
         centerTarget.x += gain * delta.x
@@ -158,7 +169,8 @@ public struct ZoomCamera: Equatable, Sendable {
     @discardableResult
     public mutating func recenter(on d: CGPoint) -> CGPoint {
         let p = screenPoint(atDisplay: d)
-        centerTarget = clamped(p, level: max(level, targetLevel))
+        // A new goal only: the target and the view keep their speeds and bend toward it.
+        goal = clamped(p, level: max(level, targetLevel))
         glideRate = Self.recenterRate
         return p
     }
@@ -212,11 +224,34 @@ public struct ZoomCamera: Equatable, Sendable {
             center.y += shift.y
             centerTarget.x += shift.x
             centerTarget.y += shift.y
+            goal?.x += shift.x
+            goal?.y += shift.y
         }
         // On the screen as it is now or as it will be, whichever lets it go further: a push
         // to the edge during a zoom in still reaches the edge, and a zoom out isn't pulled
         // in before it gets there.
-        centerTarget = clamped(centerTarget, level: max(after, targetLevel))
+        let room = max(after, targetLevel)
+        if let g = goal {
+            // Recentering: the target eases toward the goal (first spring).
+            let end = clamped(g, level: room)
+            goal = end
+            var tx = Double(centerTarget.x), tvx = Double(targetVelocity.x)
+            var ty = Double(centerTarget.y), tvy = Double(targetVelocity.y)
+            Self.spring(&tx, &tvx, to: Double(end.x), rate: Self.recenterRate, dt: dt)
+            Self.spring(&ty, &tvy, to: Double(end.y), rate: Self.recenterRate, dt: dt)
+            centerTarget = CGPoint(x: tx, y: ty)
+            targetVelocity = CGPoint(x: tvx, y: tvy)
+            if hypot(centerTarget.x - end.x, centerTarget.y - end.y) * after < Self.restDistance,
+               hypot(targetVelocity.x, targetVelocity.y) * after < Self.restSpeed {
+                centerTarget = end
+                targetVelocity = .zero
+                goal = nil
+            }
+        }
+        let held = clamped(centerTarget, level: room)
+        if held.x != centerTarget.x { targetVelocity.x = 0 }
+        if held.y != centerTarget.y { targetVelocity.y = 0 }
+        centerTarget = held
 
         // Position: glide after the target.
         var x = Double(center.x), vx = Double(centerVelocity.x)
@@ -237,7 +272,7 @@ public struct ZoomCamera: Equatable, Sendable {
            hypot(centerVelocity.x, centerVelocity.y) * after < Self.restSpeed {
             center = centerTarget
             centerVelocity = .zero
-            glideRate = Self.panRate
+            if goal == nil { glideRate = Self.panRate }
         }
     }
 
